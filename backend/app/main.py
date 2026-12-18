@@ -11,12 +11,19 @@ from typing import Any
 
 from contextlib import asynccontextmanager
 
+from collections import Counter
+from urllib.parse import quote
+
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import Response
 from pydantic import BaseModel
 
 from . import config, db
 from .classify import guess_category, guess_district, load_aliases
+from .engine import Job, SourceFile, SpecError, run_job
+from .engine.export import export_job
+from .engine.run import is_number, norm
 from .parser import SUPPORTED_EXTENSIONS, WorkbookResult
 from .parser.excel import analyze_grid, load_grids
 
@@ -221,3 +228,121 @@ def get_sheet(file_id: str, sheet_index: int, max_rows: int = 300) -> dict[str, 
         "grid": shown, "row_kinds": sheet["row_kinds"],
         "merged": [m for m in sheet["merged"] if m[0] <= max_rows], "errors": sheet["errors"], "tables": tables,
     }
+
+
+# ---------------------------------------------------------------- stage 2: 집계
+
+
+def _source_files(batch_id: str) -> list[SourceFile]:
+    if not db.rows("SELECT id FROM batches WHERE id = ?", batch_id):
+        raise HTTPException(404, "업로드 묶음을 찾지 못했어요")
+    rows = db.rows("SELECT * FROM files WHERE batch_id = ? AND status = 'parsed' ORDER BY name", batch_id)
+    return [SourceFile(r["id"], r["name"], r["district"], r["category"], _load_parsed(r["id"])) for r in rows]
+
+
+def _column_profile(tables: list[dict[str, Any]], position_by_table: list[int | None]) -> dict[str, Any]:
+    """Describe one column across files: number/text, and the distinct text values for filter pickers."""
+    numbers = texts = 0
+    values: Counter = Counter()
+    for t, pos in zip(tables, position_by_table):
+        if pos is None:
+            continue
+        for r in t["rows"]:
+            v = r["values"][pos]
+            if v is None or v == "":
+                continue
+            if is_number(v):
+                numbers += 1
+                values[v] += 1
+            else:
+                texts += 1
+                values[norm(v)] += 1
+    kind = "empty" if not numbers and not texts else "number" if numbers and not texts else \
+        "text" if texts and not numbers else "mixed"
+    distinct = [v for v, _ in values.most_common(60)]
+    if kind == "number":
+        distinct = sorted(distinct)
+    return {"kind": kind, "values": distinct[:60], "distinct_count": len(values)}
+
+
+@app.get("/api/batches/{batch_id}/schema")
+def batch_schema(batch_id: str) -> dict[str, Any]:
+    """Categories → sheets → tables → columns, merged over the files of each category."""
+    files = _source_files(batch_id)
+    out: dict[str, Any] = {}
+    for category in sorted({f.category or "기타" for f in files}):
+        group = [f for f in files if (f.category or "기타") == category]
+        sheets: dict[str, dict[str, Any]] = {}
+        for f in group:
+            for s in f.parsed["sheets"]:
+                entry = sheets.setdefault(s["name"], {"name": s["name"], "file_count": 0, "tables": {}})
+                entry["file_count"] += 1
+                for t in s["tables"]:
+                    entry["tables"].setdefault(t["index"], []).append(t)
+        sheet_list = []
+        for name, entry in sheets.items():
+            tables = []
+            for index, tlist in sorted(entry["tables"].items()):
+                first = tlist[0]
+                columns = []
+                for c in first["columns"]:
+                    positions = [next((i for i, x in enumerate(t["columns"]) if x["label"] == c["label"]), None)
+                                 for t in tlist]
+                    columns.append({"label": c["label"], "name": c["name"], **_column_profile(tlist, positions)})
+                tables.append({"index": index, "title": first["title"], "file_count": len(tlist),
+                               "data_rows": sum(len(t["rows"]) for t in tlist),
+                               "total_rows": sum(len(t["totals"]) for t in tlist), "columns": columns})
+            sheet_list.append({"name": name, "file_count": entry["file_count"], "tables": tables})
+        out[category] = {"file_count": len(group), "districts": sorted({f.district or "" for f in group}),
+                         "sheets": sheet_list}
+    return {"categories": out}
+
+
+def _run(batch_id: str, job: Job) -> dict[str, Any]:
+    try:
+        return run_job(job, _source_files(batch_id), list(load_aliases()["districts"]))
+    except SpecError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/batches/{batch_id}/run")
+def run_batch_job(batch_id: str, job: Job) -> dict[str, Any]:
+    return _run(batch_id, job)
+
+
+@app.post("/api/batches/{batch_id}/export")
+def export_batch_job(batch_id: str, job: Job) -> Response:
+    data = export_job(job, _run(batch_id, job))
+    filename = f"{job.name or '집계'}.xlsx"
+    return Response(
+        data,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f"attachment; filename=\"export.xlsx\"; filename*=UTF-8''{quote(filename)}"},
+    )
+
+
+class JobIn(BaseModel):
+    name: str
+    spec: Job
+
+
+@app.get("/api/jobs")
+def list_jobs() -> list[dict[str, Any]]:
+    return [{**r, "spec": json.loads(r["spec"])} for r in db.rows("SELECT * FROM jobs ORDER BY updated_at DESC")]
+
+
+@app.post("/api/jobs")
+def save_job(body: JobIn) -> dict[str, Any]:
+    """Save by name: saving again under the same name replaces the earlier version."""
+    existing = db.rows("SELECT id FROM jobs WHERE name = ?", body.name)
+    job_id = existing[0]["id"] if existing else _new_id()
+    spec = body.spec.model_copy(update={"name": body.name})
+    db.execute("INSERT OR REPLACE INTO jobs (id, name, spec, updated_at) VALUES (?, ?, ?, ?)",
+               job_id, body.name, spec.model_dump_json(), _now())
+    return {"id": job_id, "name": body.name, "spec": spec.model_dump(), "updated_at": _now()}
+
+
+@app.delete("/api/jobs/{job_id}")
+def delete_job(job_id: str) -> dict[str, str]:
+    db.execute("DELETE FROM jobs WHERE id = ?", job_id)
+    return {"status": "deleted"}

@@ -1,0 +1,45 @@
+{
+  "name": "정비공법별_수량집계(무안)",
+  "sheets": [
+    {
+      "title": "CCTV_관경별공법수량",
+      "kind": "aggregate",
+      "source": {"category": "CCTV조사", "sheet": "summary", "table": 0},
+      "filters": [{"column": "종합판정", "op": "in", "values": ["부분굴착", "부분굴착(+부분비굴착)"]}],
+      "group_by": ["관경(mm)"],
+      "measures": [
+        {"agg": "count", "label": "관로수"},
+        {"column": "관로연장(m)", "agg": "sum", "label": "연장(m)"},
+        {"column": "전체굴착(m)", "agg": "sum"},
+        {"column": "전체비굴착(m)", "agg": "sum"},
+        {"column": "부분굴착(m)", "agg": "sum"},
+        {"column": "부분굴착(본)", "agg": "sum"},
+        {"column": "부분비굴착(개소)", "agg": "sum"},
+        {"column": "부분비굴착(m)", "agg": "sum"},
+        {"column": "부분비굴착(본)", "agg": "sum"},
+        {"column": "모니터링(m)", "agg": "sum"},
+        {"column": "준설대상(m)", "agg": "sum"},
+        {"column": "준설량(m³)", "agg": "sum"}
+      ]
+    },
+    {
+      "title": "CCTV_대상관로",
+      "kind": "list",
+      "source": {"category": "CCTV조사", "sheet": "summary", "table": 0},
+      "filters": [{"column": "종합판정", "op": "in", "values": ["부분굴착", "부분굴착(+부분비굴착)"]}],
+      "columns": ["관로번호", "관종", "관경(mm)", "관로연장(m)", "종합판정", "전체굴착(m)", "전체비굴착(m)",
+                  "부분굴착(m)", "부분굴착(본)", "부분비굴착(개소)", "부분비굴착(m)", "부분비굴착(본)",
+                  "모니터링(m)", "준설대상(m)", "준설량(m³)"]
+    },
+    {
+      "title": "맨홀_총계",
+      "kind": "totals",
+      "source": {"category": "맨홀조사", "sheet": "결함집계(표)", "table": 0}
+    },
+    {
+      "title": "연막_총계",
+      "kind": "totals",
+      "source": {"category": "연막조사", "sheet": "조사결과표", "table": 0}
+    }
+  ]
+}

@@ -3,6 +3,7 @@
 import Link from "next/link";
 import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import JobBuilder from "@/components/JobBuilder";
 import SheetView, { Legend } from "@/components/SheetView";
 import { Batch, FileItem, SheetDetail, getBatch, getSheet, patchFile } from "@/lib/api";
 
@@ -37,6 +38,7 @@ export default function BatchPage() {
   const [sheetIndex, setSheetIndex] = useState(0);
   const [sheet, setSheet] = useState<SheetDetail | null>(null);
   const [loadingSheet, setLoadingSheet] = useState(false);
+  const [view, setView] = useState<"sheets" | "aggregate">("sheets");
 
   useEffect(() => {
     getBatch(id)
@@ -93,10 +95,22 @@ export default function BatchPage() {
             올린 자료 · {batch.created_at.replace("T", " ")}
           </h1>
         </div>
-        <Legend />
+        <div className="flex items-center gap-4">
+          <div className="flex rounded-md border border-slate-300 bg-white p-0.5 text-xs">
+            {([["sheets", "시트 보기"], ["aggregate", "집계"]] as const).map(([key, label]) => (
+              <button key={key} type="button" onClick={() => setView(key)}
+                className={`rounded px-3 py-1 ${view === key ? "bg-sky-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}>
+                {label}
+              </button>
+            ))}
+          </div>
+          {view === "sheets" && <Legend />}
+        </div>
       </header>
 
-      <div className="flex min-h-0 flex-1 gap-4">
+      {view === "aggregate" && <JobBuilder batchId={batch.id} />}
+
+      <div className={`min-h-0 flex-1 gap-4 ${view === "sheets" ? "flex" : "hidden"}`}>
         <nav className="w-72 shrink-0 space-y-4 overflow-auto">
           {groups.map(([category, files]) => (
             <section key={category}>

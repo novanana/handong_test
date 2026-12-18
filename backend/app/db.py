@@ -29,6 +29,12 @@ CREATE TABLE IF NOT EXISTS files (
     sheet_count INTEGER,
     created_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS jobs (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    spec TEXT NOT NULL,            -- 조회 명세 JSON (engine.spec.Job)
+    updated_at TEXT NOT NULL
+);
 """
 
 

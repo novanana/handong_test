@@ -97,3 +97,96 @@ export const patchFile = (fileId: string, body: { district?: string; category?: 
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body),
   });
+
+// ---------------------------------------------------------------- stage 2: 집계
+
+export type FilterOp = "in" | "not_in" | "eq" | "ne" | "contains" | "gt" | "gte" | "lt" | "lte" | "not_empty" | "empty";
+export type SpecFilter = { column: string; op: FilterOp; values: (string | number)[] };
+export type SpecMeasure = { column?: string | null; agg: "sum" | "count" | "avg" | "min" | "max"; label?: string | null };
+export type OutputSheet = {
+  title: string;
+  kind: "aggregate" | "totals" | "list";
+  source: { category: string; sheet: string; table: number };
+  filters: SpecFilter[];
+  group_by: string[];
+  measures: SpecMeasure[];
+  columns: string[];
+  skip_empty_columns?: boolean;
+};
+export type Job = { name: string; sheets: OutputSheet[] };
+
+export type SchemaColumn = {
+  label: string;
+  name: string;
+  kind: "number" | "text" | "mixed" | "empty";
+  values: (string | number)[];
+  distinct_count: number;
+};
+export type SchemaTable = {
+  index: number;
+  title: string | null;
+  file_count: number;
+  data_rows: number;
+  total_rows: number;
+  columns: SchemaColumn[];
+};
+export type SchemaSheet = { name: string; file_count: number; tables: SchemaTable[] };
+export type Schema = { categories: Record<string, { file_count: number; districts: string[]; sheets: SchemaSheet[] }> };
+
+export type FileReport = {
+  file_id: string;
+  file: string;
+  district: string | null;
+  rows: number;
+  included: number;
+  excluded: { reason: string; count: number }[];
+  warning: string | null;
+};
+export type AggregateResult = {
+  title: string;
+  kind: "aggregate";
+  group_labels: string[];
+  measure_labels: string[];
+  rows: { district: string | null; groups: Cell[]; values: (number | null)[] }[];
+  files: FileReport[];
+  warnings: string[];
+};
+export type RowsResult = {
+  title: string;
+  kind: "totals" | "list";
+  labels: string[];
+  numeric: boolean[];
+  rows: { district: string | null; file: string; row: number; values: Cell[] }[];
+  files: FileReport[];
+  warnings: string[];
+};
+export type JobResult = { name: string; sheets: (AggregateResult | RowsResult)[] };
+export type SavedJob = { id: string; name: string; spec: Job; updated_at: string };
+
+export const getSchema = (batchId: string) => request<Schema>(`/api/batches/${batchId}/schema`);
+
+const jsonInit = (method: string, body: unknown): RequestInit => ({
+  method,
+  headers: { "Content-Type": "application/json" },
+  body: JSON.stringify(body),
+});
+
+export const runJob = (batchId: string, job: Job) => request<JobResult>(`/api/batches/${batchId}/run`, jsonInit("POST", job));
+
+export async function exportJob(batchId: string, job: Job): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/batches/${batchId}/export`, jsonInit("POST", job));
+  if (!res.ok) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `${res.status} ${res.statusText}`);
+  }
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${job.name || "집계"}.xlsx`;
+  a.click();
+  URL.revokeObjectURL(url);
+}
+
+export const listJobs = () => request<SavedJob[]>("/api/jobs");
+export const saveJob = (name: string, spec: Job) => request<SavedJob>("/api/jobs", jsonInit("POST", { name, spec }));
+export const deleteJob = (id: string) => request<{ status: string }>(`/api/jobs/${id}`, { method: "DELETE" });
