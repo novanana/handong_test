@@ -7,7 +7,7 @@ import json
 import uuid
 from functools import lru_cache
 from pathlib import Path, PurePosixPath
-from typing import Any
+from typing import Any, Literal
 
 from contextlib import asynccontextmanager
 
@@ -23,6 +23,8 @@ from . import config, db
 from .assistant import AssistantUnavailable, chat_turn, get_client
 from .classify import guess_category, guess_district, load_aliases
 from .engine import Job, SourceFile, SpecError, run_job
+from .engine.aliases import AliasBook
+from .engine.check import check_job
 from .engine.export import export_job
 from .engine.run import is_number, norm
 from .parser import SUPPORTED_EXTENSIONS, WorkbookResult
@@ -299,11 +301,22 @@ def batch_schema(batch_id: str) -> dict[str, Any]:
     return {"categories": out}
 
 
+def _alias_book() -> AliasBook:
+    return AliasBook.from_rows(db.rows("SELECT * FROM aliases"))
+
+
 def _run(batch_id: str, job: Job) -> dict[str, Any]:
     try:
-        return run_job(job, _source_files(batch_id), list(load_aliases()["districts"]))
+        return run_job(job, _source_files(batch_id), list(load_aliases()["districts"]), _alias_book())
     except SpecError as exc:
         raise HTTPException(422, str(exc)) from exc
+
+
+@app.post("/api/batches/{batch_id}/check")
+def check_batch_job(batch_id: str, job: Job) -> dict[str, Any]:
+    """실행 전 점검: what the job names that these files don't have, with candidates to map it to."""
+    issues = check_job(job, _source_files(batch_id), _alias_book())
+    return {"issues": issues, "blocking": any(i["level"] == "error" for i in issues)}
 
 
 @app.post("/api/batches/{batch_id}/run")
@@ -346,6 +359,91 @@ def save_job(body: JobIn) -> dict[str, Any]:
 @app.delete("/api/jobs/{job_id}")
 def delete_job(job_id: str) -> dict[str, str]:
     db.execute("DELETE FROM jobs WHERE id = ?", job_id)
+    return {"status": "deleted"}
+
+
+def _job_row(job_id: str) -> dict[str, Any]:
+    found = db.rows("SELECT * FROM jobs WHERE id = ?", job_id)
+    if not found:
+        raise HTTPException(404, "작업을 찾지 못했어요")
+    return {**found[0], "spec": json.loads(found[0]["spec"])}
+
+
+class JobRename(BaseModel):
+    name: str
+
+
+@app.patch("/api/jobs/{job_id}")
+def rename_job(job_id: str, body: JobRename) -> dict[str, Any]:
+    row = _job_row(job_id)
+    name = body.name.strip()
+    if not name:
+        raise HTTPException(400, "이름을 입력해 주세요")
+    if db.rows("SELECT id FROM jobs WHERE name = ? AND id != ?", name, job_id):
+        raise HTTPException(409, f"'{name}' 이름의 작업이 이미 있어요")
+    spec = {**row["spec"], "name": name}
+    db.execute("UPDATE jobs SET name = ?, spec = ?, updated_at = ? WHERE id = ?",
+               name, json.dumps(spec, ensure_ascii=False), _now(), job_id)
+    return _job_row(job_id)
+
+
+@app.post("/api/jobs/{job_id}/duplicate")
+def duplicate_job(job_id: str) -> dict[str, Any]:
+    row = _job_row(job_id)
+    taken = {r["name"] for r in db.rows("SELECT name FROM jobs")}
+    n, name = 1, f"{row['name']} (복사본)"
+    while name in taken:
+        n += 1
+        name = f"{row['name']} (복사본 {n})"
+    return save_job(JobIn(name=name, spec=Job.model_validate(row["spec"])))
+
+
+@app.get("/api/jobs/{job_id}/download")
+def download_job(job_id: str) -> Response:
+    row = _job_row(job_id)
+    data = json.dumps(row["spec"], ensure_ascii=False, indent=2).encode("utf-8")
+    return Response(data, media_type="application/json", headers={
+        "Content-Disposition": f"attachment; filename=\"job.json\"; filename*=UTF-8''{quote(row['name'] + '.json')}"})
+
+
+# ---------------------------------------------------------------- stage 3: 별칭 사전
+
+
+class AliasIn(BaseModel):
+    kind: Literal["sheet", "column", "value"]
+    category: str
+    sheet: str = ""
+    column: str = ""
+    canonical: str
+    alias: str
+
+
+@app.get("/api/aliases")
+def list_aliases() -> list[dict[str, Any]]:
+    return db.rows("SELECT * FROM aliases ORDER BY created_at DESC")
+
+
+@app.post("/api/aliases")
+def add_alias(body: AliasIn) -> dict[str, Any]:
+    if norm(body.canonical) == norm(body.alias):
+        raise HTTPException(400, "같은 이름끼리는 대응할 필요가 없어요")
+    sheet = "" if body.kind == "sheet" else body.sheet
+    column = body.column if body.kind == "value" else ""
+    existing = db.rows("SELECT * FROM aliases WHERE kind = ? AND category = ? AND sheet = ? AND column_name = ?"
+                       " AND canonical = ? AND alias = ?", body.kind, body.category, sheet, column,
+                       body.canonical, body.alias)
+    if existing:
+        return existing[0]
+    alias_id = _new_id()
+    db.execute("INSERT INTO aliases (id, kind, category, sheet, column_name, canonical, alias, created_at)"
+               " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", alias_id, body.kind, body.category, sheet, column,
+               body.canonical, body.alias, _now())
+    return db.rows("SELECT * FROM aliases WHERE id = ?", alias_id)[0]
+
+
+@app.delete("/api/aliases/{alias_id}")
+def delete_alias(alias_id: str) -> dict[str, str]:
+    db.execute("DELETE FROM aliases WHERE id = ?", alias_id)
     return {"status": "deleted"}
 
 

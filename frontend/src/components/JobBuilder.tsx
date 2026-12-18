@@ -1,11 +1,13 @@
 "use client";
 
-import { useEffect, useMemo, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
+import AliasList from "@/components/AliasList";
 import ChatPanel from "@/components/ChatPanel";
-import ResultPreview from "@/components/ResultPreview";
+import MappingPanel, { issueKey } from "@/components/MappingPanel";
+import ResultPreview, { StatusBadge } from "@/components/ResultPreview";
 import {
-  FilterOp, Job, JobResult, OutputSheet, SavedJob, Schema, SchemaColumn, SchemaTable,
-  deleteJob, exportJob, getSchema, listJobs, runJob, saveJob,
+  CheckIssue, FilterOp, Job, JobResult, OutputSheet, SavedJob, Schema, SchemaColumn, SchemaTable,
+  checkJob, deleteJob, downloadJob, duplicateJob, exportJob, getSchema, listJobs, renameJob, runJob, saveJob,
 } from "@/lib/api";
 
 const KIND_LABEL: Record<OutputSheet["kind"], string> = {
@@ -53,8 +55,8 @@ function Chips({ options, selected, onToggle }: {
 
 const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
-function SheetEditor({ sheet, schema, onChange, onRemove }: {
-  sheet: OutputSheet; schema: Schema; onChange: (s: OutputSheet) => void; onRemove: () => void;
+function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
+  sheet: OutputSheet; schema: Schema; onChange: (s: OutputSheet) => void; onRemove: () => void; onCopy: () => void;
 }) {
   const cat = schema.categories[sheet.source.category];
   const sheets = cat?.sheets ?? [];
@@ -75,7 +77,8 @@ function SheetEditor({ sheet, schema, onChange, onRemove }: {
         <select value={sheet.kind} onChange={(e) => set({ kind: e.target.value as OutputSheet["kind"] })} className={box}>
           {Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
-        <button type="button" onClick={onRemove} className="ml-auto text-rose-600 hover:underline">시트 삭제</button>
+        <button type="button" onClick={onCopy} className="ml-auto text-sky-700 hover:underline">시트 복사</button>
+        <button type="button" onClick={onRemove} className="text-rose-600 hover:underline">시트 삭제</button>
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -216,6 +219,10 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
   const [showJson, setShowJson] = useState(false);
   const [jsonText, setJsonText] = useState("");
   const [history, setHistory] = useState<Job[]>([]); // specs replaced by chat proposals, for 되돌리기
+  const [issues, setIssues] = useState<CheckIssue[] | null>(null);
+  const [dismissed, setDismissed] = useState<Set<string>>(new Set());
+  const [aliasVersion, setAliasVersion] = useState(0);
+  const importInput = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
     getSchema(batchId).then((s) => {
@@ -241,10 +248,48 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
 
   const canRun = useMemo(() => job.sheets.length > 0 && job.sheets.every((s) => s.kind !== "aggregate" || s.measures.length > 0), [job]);
 
+  // 실행 전 점검 first: names the files don't have open the mapping panel instead of failing the run
+  const precheck = async (target: Job, skip: Set<string>): Promise<boolean> => {
+    const check = await checkJob(batchId, target);
+    const open = check.issues.filter((i) => !skip.has(issueKey(i)));
+    setIssues(open.length ? open : null);
+    return open.length === 0;
+  };
+
+  const preview = (target: Job = job, skip: Set<string> = dismissed) =>
+    act("미리보기", async () => {
+      if (!(await precheck(target, skip))) { setResult(null); return; }
+      setResult(await runJob(batchId, target));
+    });
+
+  const download = () =>
+    act("내보내기", async () => {
+      if (!(await precheck(job, dismissed))) return;
+      const checked = await runJob(batchId, job);
+      setResult(checked);
+      if (checked.check_status === "error"
+        && !window.confirm("검산 오류가 있어요. 결과 화면의 검산 항목을 확인하세요. 그래도 내려받을까요?")) return;
+      await exportJob(batchId, job);
+    });
+
+  const current = saved.find((s) => s.name === job.name);
+  const importJson = async (file: File | undefined) => {
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text()) as Job;
+      if (!Array.isArray(parsed.sheets)) throw new Error("sheets가 없어요");
+      setJob({ name: parsed.name || file.name.replace(/\.json$/i, ""), sheets: parsed.sheets });
+      setResult(null);
+      setIssues(null);
+    } catch (e) {
+      setError(`작업 파일을 읽지 못했어요: ${(e as Error).message}`);
+    }
+  };
+
   const applyJob = (next: Job, remember: boolean) => {
     if (remember) setHistory((h) => [...h, job]);
     setJob(next);
-    act("미리보기", async () => setResult(await runJob(batchId, next)));
+    preview(next);
   };
   const undo = () => {
     const prev = history[history.length - 1];
@@ -263,7 +308,7 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
           <input value={job.name} onChange={(e) => setJob({ ...job, name: e.target.value })} className={`${box} w-56`} />
           <select className={box} value="" onChange={(e) => {
             const found = saved.find((s) => s.id === e.target.value);
-            if (found) { setJob(found.spec); setResult(null); }
+            if (found) { setJob(found.spec); setResult(null); setIssues(null); setDismissed(new Set()); }
           }}>
             <option value="">저장한 작업 불러오기…</option>
             {saved.map((s) => <option key={s.id} value={s.id}>{s.name}</option>)}
@@ -272,17 +317,45 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
             onClick={() => act("저장", async () => { await saveJob(job.name, job); setSaved(await listJobs()); })}>
             작업 저장
           </button>
-          {saved.some((s) => s.name === job.name) && (
-            <button type="button" className="text-slate-500 hover:text-rose-600"
-              onClick={() => act("삭제", async () => {
-                const found = saved.find((s) => s.name === job.name);
-                if (found) { await deleteJob(found.id); setSaved(await listJobs()); }
-              })}>저장본 삭제</button>
+          {current && (
+            <>
+              <button type="button" className="text-sky-700 hover:underline"
+                onClick={() => act("복제", async () => {
+                  const copy = await duplicateJob(current.id);
+                  setSaved(await listJobs());
+                  setJob(copy.spec);
+                })}>복제</button>
+              <button type="button" className="text-sky-700 hover:underline"
+                onClick={() => {
+                  const name = window.prompt("새 작업 이름", current.name)?.trim();
+                  if (name && name !== current.name)
+                    act("이름 바꾸기", async () => {
+                      const renamed = await renameJob(current.id, name);
+                      setSaved(await listJobs());
+                      setJob({ ...job, name: renamed.name });
+                    });
+                }}>이름 바꾸기</button>
+              <button type="button" className="text-sky-700 hover:underline"
+                onClick={() => act("파일 저장", () => downloadJob(current))}>JSON 내보내기</button>
+              <button type="button" className="text-slate-500 hover:text-rose-600"
+                onClick={() => {
+                  if (window.confirm(`'${current.name}' 작업을 삭제할까요?`))
+                    act("삭제", async () => { await deleteJob(current.id); setSaved(await listJobs()); });
+                }}>저장본 삭제</button>
+            </>
           )}
+          <button type="button" className="text-sky-700 hover:underline" onClick={() => importInput.current?.click()}>
+            JSON 가져오기
+          </button>
+          <input ref={importInput} type="file" accept=".json,application/json" hidden
+            onChange={(e) => { importJson(e.target.files?.[0]); e.target.value = ""; }} />
           <button type="button" onClick={() => setShowJson((v) => !v)} className="ml-auto text-slate-500 hover:underline">
             {showJson ? "명세 JSON 닫기" : "명세 JSON"}
           </button>
         </div>
+        {!current && saved.length > 0 && (
+          <p className="-mt-2 px-1 text-[11px] text-slate-500">저장하지 않은 작업이에요. 작업 저장을 누르면 이 이름으로 저장돼요.</p>
+        )}
 
         {showJson && (
           <div className="rounded-lg border border-slate-200 bg-white p-3 text-xs">
@@ -297,23 +370,26 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
         {job.sheets.map((s, i) => (
           <SheetEditor key={i} sheet={s} schema={schema}
             onChange={(next) => setJob({ ...job, sheets: job.sheets.map((x, j) => (j === i ? next : x)) })}
-            onRemove={() => setJob({ ...job, sheets: job.sheets.filter((_, j) => j !== i) })} />
+            onRemove={() => setJob({ ...job, sheets: job.sheets.filter((_, j) => j !== i) })}
+            onCopy={() => setJob({ ...job, sheets: [...job.sheets.slice(0, i + 1),
+              { ...structuredClone(s), title: `${s.title} (복사)` }, ...job.sheets.slice(i + 1)] })} />
         ))}
         <button type="button" onClick={() => setJob({ ...job, sheets: [...job.sheets, emptySheet(schema)] })}
           className="w-full rounded-lg border border-dashed border-slate-300 py-2 text-xs text-slate-600 hover:bg-white">
           + 결과 시트 추가
         </button>
+        <AliasList refreshKey={aliasVersion} />
       </div>
 
       <div className="flex min-w-0 flex-1 flex-col gap-2">
         <div className="flex items-center gap-2">
           <button type="button" disabled={!canRun || !!busy}
-            onClick={() => act("미리보기", async () => setResult(await runJob(batchId, job)))}
+            onClick={() => preview()}
             className="rounded-md bg-sky-600 px-3 py-1.5 text-xs font-semibold text-white hover:bg-sky-700 disabled:opacity-50">
             {busy === "미리보기" ? "계산하는 중…" : "미리보기"}
           </button>
           <button type="button" disabled={!canRun || !!busy}
-            onClick={() => act("내보내기", () => exportJob(batchId, job))}
+            onClick={download}
             className="rounded-md border border-sky-600 px-3 py-1.5 text-xs font-semibold text-sky-700 hover:bg-sky-50 disabled:opacity-50">
             {busy === "내보내기" ? "만드는 중…" : "엑셀 내려받기"}
           </button>
@@ -321,8 +397,24 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
           {busy && !["미리보기", "내보내기"].includes(busy) && <span className="text-xs text-slate-500">{busy} 중…</span>}
         </div>
         {error && <p className="rounded-md bg-rose-50 p-2 text-xs text-rose-700">{error}</p>}
-        <div className="min-h-0 flex-1 overflow-auto">
-          {result ? <ResultPreview result={result} /> : <p className="text-xs text-slate-500">조건을 고르고 미리보기를 누르세요.</p>}
+        <div className="min-h-0 flex-1 space-y-3 overflow-auto">
+          {issues && (
+            <MappingPanel issues={issues} onClose={() => setIssues(null)}
+              onMapped={() => { setAliasVersion((v) => v + 1); preview(); }}
+              onDismiss={(issue) => {
+                const next = new Set(dismissed).add(issueKey(issue));
+                setDismissed(next);
+                preview(job, next);
+              }} />
+          )}
+          {result ? (
+            <>
+              <div className="flex items-center gap-2 text-xs text-slate-600">
+                전체 <StatusBadge status={result.check_status} />
+              </div>
+              <ResultPreview result={result} />
+            </>
+          ) : !issues && <p className="text-xs text-slate-500">조건을 고르거나 저장한 작업을 불러온 뒤 미리보기를 누르세요.</p>}
         </div>
       </div>
 

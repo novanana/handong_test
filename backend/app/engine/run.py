@@ -1,7 +1,8 @@
 """Run a 조회 명세 over the parsed files of an upload batch.
 
 Numbers are computed here, in code. The result keeps, per file, how many rows were included and why
-the others were left out, so the screen can show it next to the numbers.
+the others were left out, and a list of 검산 checks, so the screen can show both next to the numbers.
+Names in the job are looked up as written first, then through the 별칭 사전 (AliasBook).
 """
 from __future__ import annotations
 
@@ -10,6 +11,7 @@ from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from .aliases import EMPTY, AliasBook, norm
 from .spec import Filter, Job, Measure, OutputSheet
 
 
@@ -17,8 +19,7 @@ class SpecError(ValueError):
     """The 명세 refers to something that is not in the files (shown to the user as is)."""
 
 
-def norm(v: Any) -> str:
-    return re.sub(r"\s+", "", str(v)) if v is not None else ""
+RATIO_RE = re.compile(r"%|률|율|비율|평균")  # columns whose rows don't add up to a total
 
 
 def is_number(v: Any) -> bool:
@@ -42,15 +43,43 @@ class ColumnRef:
     name: str
 
 
-def find_table(f: SourceFile, sheet: str, table: int) -> dict[str, Any] | None:
-    s = next((s for s in f.parsed["sheets"] if norm(s["name"]) == norm(sheet)), None)
+@dataclass
+class Names:
+    """Alias lookups for one output sheet's source."""
+    book: AliasBook
+    category: str
+    sheet: str
+
+    @classmethod
+    def of(cls, sheet: OutputSheet, book: AliasBook) -> "Names":
+        return cls(book, sheet.source.category, sheet.source.sheet)
+
+    def sheets(self) -> list[str]:
+        return self.book.sheet_aliases(self.category, self.sheet)
+
+    def columns(self, ref: str) -> list[str]:
+        return self.book.column_aliases(self.category, self.sheet, ref)
+
+    def values(self, column: str, value: Any) -> list[str]:
+        return self.book.value_aliases(self.category, self.sheet, column, value)
+
+
+def find_sheet(f: SourceFile, sheet: str, aliases: list[str] = ()) -> dict[str, Any] | None:
+    for name in [sheet, *aliases]:
+        s = next((s for s in f.parsed["sheets"] if norm(s["name"]) == norm(name)), None)
+        if s is not None:
+            return s
+    return None
+
+
+def find_table(f: SourceFile, sheet: str, table: int, aliases: list[str] = ()) -> dict[str, Any] | None:
+    s = find_sheet(f, sheet, aliases)
     if s is None or table >= len(s["tables"]):
         return None
     return s["tables"][table]
 
 
-def resolve_column(table: dict[str, Any], ref: str) -> ColumnRef:
-    """Find a column by its full label, then by its short name when that is unambiguous."""
+def _match_column(table: dict[str, Any], ref: str) -> ColumnRef | None:
     cols = table["columns"]
     target = norm(ref)
     for i, c in enumerate(cols):
@@ -62,7 +91,17 @@ def resolve_column(table: dict[str, Any], ref: str) -> ColumnRef:
         return ColumnRef(i, c["label"], c["name"])
     if len(by_name) > 1:
         raise SpecError(f"'{ref}' 열이 여러 개예요: " + ", ".join(c["label"] for _, c in by_name))
-    close = [c["label"] for c in cols if target and target in norm(c["label"])][:5]
+    return None
+
+
+def resolve_column(table: dict[str, Any], ref: str, aliases: list[str] = ()) -> ColumnRef:
+    """Find a column by its full label, then by its unambiguous short name, then through its aliases."""
+    for name in [ref, *aliases]:
+        found = _match_column(table, name)
+        if found is not None:
+            return found
+    target = norm(ref)
+    close = [c["label"] for c in table["columns"] if target and target in norm(c["label"])][:5]
     hint = f" 비슷한 열: {', '.join(close)}" if close else ""
     raise SpecError(f"'{ref}' 열을 찾지 못했어요.{hint}")
 
@@ -84,20 +123,19 @@ def _to_number(v: Any) -> float | None:
     return None
 
 
-def make_predicate(table: dict[str, Any], flt: Filter) -> tuple[ColumnRef, Callable[[Any], bool]]:
-    col = resolve_column(table, flt.column)
+def make_predicate(table: dict[str, Any], flt: Filter,
+                   names: Names | None = None) -> tuple[ColumnRef, Callable[[Any], bool]]:
+    col = resolve_column(table, flt.column, names.columns(flt.column) if names else ())
     wanted = {norm(v) for v in flt.values}
+    if names:
+        wanted |= {norm(a) for v in flt.values for a in names.values(flt.column, v)}
     nums = [n for n in (_to_number(v) for v in flt.values) if n is not None]
     op = flt.op
 
     def check(v: Any) -> bool:
-        if op == "in":
+        if op in ("in", "eq"):
             return norm(v) in wanted
-        if op == "not_in":
-            return norm(v) not in wanted
-        if op == "eq":
-            return norm(v) in wanted
-        if op == "ne":
+        if op in ("not_in", "ne"):
             return norm(v) not in wanted
         if op == "contains":
             return any(w in norm(v) for w in wanted)
@@ -123,6 +161,11 @@ def _sort_key(v: Any) -> tuple:
     return (0, v, "") if is_number(v) else (1, 0, norm(v))
 
 
+def _round(v: float) -> float | int:
+    v = round(v, 6)
+    return int(v) if float(v).is_integer() else v
+
+
 @dataclass
 class FileReport:
     file_id: str
@@ -134,17 +177,66 @@ class FileReport:
     warning: str | None = None
 
 
-def _select_rows(sheet: OutputSheet, files: list[SourceFile]):
-    """Yield (file, table, included rows) after filters, and fill a FileReport per file."""
+# ---------------------------------------------------------------- 검산
+
+
+def _check(level: str, message: str) -> dict[str, str]:
+    return {"level": level, "message": message}  # level: error | warn | info | ok
+
+
+def check_totals_row(f: SourceFile, table: dict[str, Any], cols: list[ColumnRef]) -> list[dict[str, str]]:
+    """Every data row of the source must add up to the source's own 합계 row (catches rows the parser missed)."""
+    if not table["totals"]:
+        return [_check("info", f"{f.name}: 원본에 합계 행이 없어 합계 대조는 건너뛰었어요")]
+    total = table["totals"][0]["values"]
+    matched, out = 0, []
+    for col in cols:
+        expected = total[col.position]
+        if not is_number(expected) or RATIO_RE.search(col.label):
+            continue
+        values = [_to_number(r["values"][col.position]) for r in table["rows"]]
+        if not any(v is not None for v in values):
+            continue
+        got = sum(v or 0.0 for v in values)
+        if abs(got - expected) > max(1e-6 * abs(expected), 0.0005):
+            out.append(_check("warn", f"{f.name}: '{col.name}' 데이터 행의 합 {_round(got)}이 원본 합계 행 "
+                                      f"{_round(expected)}과 달라요"))
+        else:
+            matched += 1
+    if matched:
+        out.insert(0, _check("ok", f"{f.name}: 원본 합계 행과 {matched}개 열이 일치해요"))
+    return out
+
+
+def check_error_cells(f: SourceFile, sheet_name: str, aliases: list[str], table: dict[str, Any],
+                      rows: list[dict[str, Any]], cols: list[ColumnRef]) -> list[dict[str, str]]:
+    sheet = find_sheet(f, sheet_name, aliases)
+    used_rows = {r["row"] for r in rows}
+    used_cols = {table["first_col"] + c.position for c in cols}
+    bad = [e for e in (sheet or {}).get("errors", []) if e["row"] in used_rows and e["col"] in used_cols]
+    return [_check("warn", f"{f.name}: 쓰인 셀 {len(bad)}개에 오류값이 있어요 "
+                           f"({', '.join(f'{e['row']}행 {e['value']}' for e in bad[:3])})")] if bad else []
+
+
+def summarize(checks: list[dict[str, str]]) -> str:
+    levels = {c["level"] for c in checks}
+    return "error" if "error" in levels else "warn" if "warn" in levels else "ok"
+
+
+# ---------------------------------------------------------------- runners
+
+
+def _select_rows(sheet: OutputSheet, files: list[SourceFile], names: Names):
+    """Apply the filters per file; returns FileReports and (file, table, included rows)."""
     reports, picked = [], []
     for f in files:
-        table = find_table(f, sheet.source.sheet, sheet.source.table)
+        table = find_table(f, sheet.source.sheet, sheet.source.table, names.sheets())
         rep = FileReport(f.id, f.name, f.district)
         reports.append(rep)
         if table is None:
             rep.warning = f"'{sheet.source.sheet}' 시트(표 {sheet.source.table + 1})가 없어요"
             continue
-        preds = [(flt, *make_predicate(table, flt)) for flt in sheet.filters]
+        preds = [(flt, *make_predicate(table, flt, names)) for flt in sheet.filters]
         rows = table["rows"]
         rep.rows = len(rows)
         reasons: Counter = Counter()
@@ -163,20 +255,21 @@ def _select_rows(sheet: OutputSheet, files: list[SourceFile]):
     return reports, picked
 
 
-def _round(v: float) -> float | int:
-    v = round(v, 6)
-    return int(v) if float(v).is_integer() else v
+def _missing_sheet_checks(reports: list[FileReport]) -> list[dict[str, str]]:
+    return [_check("error", f"{r.file}: {r.warning}") for r in reports if r.warning]
 
 
-def run_aggregate(sheet: OutputSheet, files: list[SourceFile], known: list[str]) -> dict[str, Any]:
-    reports, picked = _select_rows(sheet, files)
+def run_aggregate(sheet: OutputSheet, files: list[SourceFile], known: list[str], book: AliasBook) -> dict[str, Any]:
+    names = Names.of(sheet, book)
+    col = lambda table, ref: resolve_column(table, ref, names.columns(ref))  # noqa: E731
+    reports, picked = _select_rows(sheet, files, names)
     if not sheet.measures:
         raise SpecError(f"'{sheet.title}': 합산할 열을 하나 이상 골라 주세요")
     header_table = next((t for _, t, _ in picked), None)
     if header_table is None:
         raise SpecError(f"'{sheet.title}': '{sheet.source.sheet}' 시트가 있는 파일이 없어요")
 
-    group_labels = [short_label(header_table, resolve_column(header_table, g)) for g in sheet.group_by]
+    group_labels = [short_label(header_table, col(header_table, g)) for g in sheet.group_by]
     measure_labels = []
     for m in sheet.measures:
         if m.agg == "count":
@@ -184,25 +277,31 @@ def run_aggregate(sheet: OutputSheet, files: list[SourceFile], known: list[str])
         else:
             if not m.column:
                 raise SpecError(f"'{sheet.title}': {m.agg} 계산에는 열이 필요해요")
-            measure_labels.append(m.label or short_label(header_table, resolve_column(header_table, m.column)))
+            measure_labels.append(m.label or short_label(header_table, col(header_table, m.column)))
 
     acc: dict[tuple, list[list[float]]] = defaultdict(lambda: [[] for _ in sheet.measures])
     warnings: list[str] = []
+    checks = _missing_sheet_checks(reports)
     for f, table, rows in picked:
-        gcols = [resolve_column(table, g) for g in sheet.group_by]
-        mcols = [resolve_column(table, m.column) if m.agg != "count" else None for m in sheet.measures]
+        gcols = [col(table, g) for g in sheet.group_by]
+        mcols = [col(table, m.column) if m.agg != "count" else None for m in sheet.measures]
         for r in rows:
             key = (f.district, *[r["values"][c.position] for c in gcols])
             bucket = acc[key]
-            for i, (m, col) in enumerate(zip(sheet.measures, mcols)):
+            for i, (m, mc) in enumerate(zip(sheet.measures, mcols)):
                 if m.agg == "count":
                     bucket[i].append(1)
                     continue
-                v = r["values"][col.position]
+                v = r["values"][mc.position]
                 n = _to_number(v)
                 if n is None and v not in (None, ""):
-                    warnings.append(f"{f.name} {r['row']}행 '{col.name}' 값 '{v}'은 숫자가 아니라 뺐어요")
+                    warnings.append(f"{f.name} {r['row']}행 '{mc.name}' 값 '{v}'은 숫자가 아니라 뺐어요")
                 bucket[i].append(n or 0.0)
+        summed = [mc for m, mc in zip(sheet.measures, mcols) if mc is not None and m.agg == "sum"]
+        checks += check_totals_row(f, table, summed)
+        checks += check_error_cells(f, sheet.source.sheet, names.sheets(), table, rows, [*gcols, *summed])
+    if warnings:
+        checks.append(_check("warn", f"숫자가 아닌 값 {len(warnings)}개를 합산에서 뺐어요"))
 
     def finish(values: list[float], m: Measure) -> float | int | None:
         if not values:
@@ -220,15 +319,17 @@ def run_aggregate(sheet: OutputSheet, files: list[SourceFile], known: list[str])
                          "values": [finish(vals, m) for vals, m in zip(acc[key], sheet.measures)]})
     return {"title": sheet.title, "kind": "aggregate", "group_labels": group_labels,
             "measure_labels": measure_labels, "rows": rows_out, "files": [r.__dict__ for r in reports],
-            "warnings": warnings[:50]}
+            "warnings": warnings[:50], "checks": checks, "check_status": summarize(checks)}
 
 
-def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str]) -> dict[str, Any]:
+def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str], book: AliasBook) -> dict[str, Any]:
     """'totals' collects each file's 합계 row; 'list' lists the filtered data rows."""
+    names = Names.of(sheet, book)
+    col = lambda table, ref: resolve_column(table, ref, names.columns(ref))  # noqa: E731
     if sheet.kind == "totals":
         reports, picked = [], []
         for f in files:
-            table = find_table(f, sheet.source.sheet, sheet.source.table)
+            table = find_table(f, sheet.source.sheet, sheet.source.table, names.sheets())
             rep = FileReport(f.id, f.name, f.district)
             reports.append(rep)
             if table is None:
@@ -240,7 +341,7 @@ def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str]) -> d
             rep.rows = rep.included = len(table["totals"])
             picked.append((f, table, table["totals"]))
     else:
-        reports, picked = _select_rows(sheet, files)
+        reports, picked = _select_rows(sheet, files, names)
 
     header_table = next((t for _, t, _ in picked), None)
     if header_table is None:
@@ -250,14 +351,17 @@ def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str]) -> d
     order = district_order([f.district for f, _, _ in picked], known)
     picked.sort(key=lambda p: (order.index(p[0].district), p[0].name))
     out_rows = []
+    checks = _missing_sheet_checks(reports)
     # totals keep the full multi-row label: a short "내부" or "구조적" loses its meaning in a wide sheet
-    labels = [(resolve_column(header_table, w).label if sheet.kind == "totals"
-               else short_label(header_table, resolve_column(header_table, w))) for w in wanted]
+    labels = [(col(header_table, w).label if sheet.kind == "totals"
+               else short_label(header_table, col(header_table, w))) for w in wanted]
     for f, table, rows in picked:
-        cols = [resolve_column(table, w) for w in wanted]
+        cols = [col(table, w) for w in wanted]
         for r in rows:
             out_rows.append({"district": f.district, "file": f.name, "row": r["row"],
                              "values": [r["values"][c.position] for c in cols]})
+        checks += check_totals_row(f, table, cols)
+        checks += check_error_cells(f, sheet.source.sheet, names.sheets(), table, rows, cols)
 
     keep = list(range(len(labels)))
     if sheet.kind == "totals" and sheet.skip_empty_columns:
@@ -267,15 +371,18 @@ def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str]) -> d
     return {"title": sheet.title, "kind": sheet.kind, "labels": [labels[i] for i in keep],
             "numeric": [all(is_number(r["values"][i]) or r["values"][i] is None for r in out_rows) for i in keep],
             "rows": [{**r, "values": [r["values"][i] for i in keep]} for r in out_rows],
-            "files": [r.__dict__ for r in reports], "warnings": []}
+            "files": [r.__dict__ for r in reports], "warnings": [],
+            "checks": checks, "check_status": summarize(checks)}
 
 
-def run_job(job: Job, files: list[SourceFile], known_districts: list[str]) -> dict[str, Any]:
+def run_job(job: Job, files: list[SourceFile], known_districts: list[str], book: AliasBook = EMPTY) -> dict[str, Any]:
     results = []
     for sheet in job.sheets:
         scoped = [f for f in files if norm(f.category) == norm(sheet.source.category)]
         if not scoped:
             raise SpecError(f"'{sheet.title}': '{sheet.source.category}' 파일이 없어요")
         runner = run_aggregate if sheet.kind == "aggregate" else run_rows
-        results.append(runner(sheet, scoped, known_districts))
-    return {"name": job.name, "sheets": results}
+        results.append(runner(sheet, scoped, known_districts, book))
+    statuses = [r["check_status"] for r in results]
+    overall = "error" if "error" in statuses else "warn" if "warn" in statuses else "ok"
+    return {"name": job.name, "sheets": results, "check_status": overall}

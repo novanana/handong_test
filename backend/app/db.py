@@ -35,6 +35,17 @@ CREATE TABLE IF NOT EXISTS jobs (
     spec TEXT NOT NULL,            -- 조회 명세 JSON (engine.spec.Job)
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS aliases (
+    id TEXT PRIMARY KEY,
+    kind TEXT NOT NULL,            -- sheet | column | value
+    category TEXT NOT NULL,        -- 조사 종류
+    sheet TEXT NOT NULL,           -- sheet name as written in the job ('' for kind=sheet)
+    column_name TEXT NOT NULL,     -- column as written in the job (kind=value only, else '')
+    canonical TEXT NOT NULL,       -- name used in the job
+    alias TEXT NOT NULL,           -- name found in the new files
+    created_at TEXT NOT NULL,
+    UNIQUE (kind, category, sheet, column_name, canonical, alias)
+);
 CREATE TABLE IF NOT EXISTS chats (
     id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL REFERENCES batches(id),

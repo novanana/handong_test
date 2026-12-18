@@ -9,6 +9,7 @@ from openpyxl import Workbook
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
+from .run import RATIO_RE
 from .spec import Job, OutputSheet
 
 THIN = Side(style="thin", color="BFBFBF")
@@ -16,7 +17,6 @@ BORDER = Border(left=THIN, right=THIN, top=THIN, bottom=THIN)
 HEAD = PatternFill("solid", fgColor="DDEBF7")
 SUB = PatternFill("solid", fgColor="F2F2F2")
 TOTAL = PatternFill("solid", fgColor="FFF2CC")
-RATIO_RE = re.compile(r"%|률|율|비율|평균")  # columns where a sum makes no sense
 OP_TEXT = {"in": "∈", "not_in": "∉", "eq": "=", "ne": "≠", "contains": "포함", "gt": ">", "gte": "≥",
            "lt": "<", "lte": "≤", "empty": "비어 있음", "not_empty": "값 있음"}
 INVALID_SHEET_CHARS = re.compile(r"[\[\]\*\?/\\:]")

@@ -150,6 +150,8 @@ export type AggregateResult = {
   rows: { district: string | null; groups: Cell[]; values: (number | null)[] }[];
   files: FileReport[];
   warnings: string[];
+  checks: ResultCheck[];
+  check_status: "ok" | "warn" | "error";
 };
 export type RowsResult = {
   title: string;
@@ -159,8 +161,10 @@ export type RowsResult = {
   rows: { district: string | null; file: string; row: number; values: Cell[] }[];
   files: FileReport[];
   warnings: string[];
+  checks: ResultCheck[];
+  check_status: "ok" | "warn" | "error";
 };
-export type JobResult = { name: string; sheets: (AggregateResult | RowsResult)[] };
+export type JobResult = { name: string; sheets: (AggregateResult | RowsResult)[]; check_status: "ok" | "warn" | "error" };
 export type SavedJob = { id: string; name: string; spec: Job; updated_at: string };
 
 export const getSchema = (batchId: string) => request<Schema>(`/api/batches/${batchId}/schema`);
@@ -231,4 +235,55 @@ export async function sendChatMessage(chatId: string, text: string, job: Job, on
       if (chunk.startsWith("data: ")) onEvent(JSON.parse(chunk.slice(6)) as ChatEvent);
     }
   }
+}
+
+// ---------------------------------------------------------------- stage 3: 작업 재사용·열 매핑·검산
+
+export type CheckIssue = {
+  kind: "missing_category" | "missing_sheet" | "missing_column" | "missing_value";
+  level: "error" | "warn";
+  sheet_index: number;
+  sheet_title: string;
+  sheet_titles: string[];
+  category: string;
+  sheet: string;
+  name: string;
+  column?: string;
+  files: string[];
+  used_in: string[];
+  candidates: string[];
+  options?: string[];
+  note?: string | null;
+};
+export type CheckResult = { issues: CheckIssue[]; blocking: boolean };
+export type Alias = {
+  id: string;
+  kind: "sheet" | "column" | "value";
+  category: string;
+  sheet: string;
+  column_name: string;
+  canonical: string;
+  alias: string;
+  created_at: string;
+};
+export type ResultCheck = { level: "error" | "warn" | "info" | "ok"; message: string };
+
+export const checkJob = (batchId: string, job: Job) =>
+  request<CheckResult>(`/api/batches/${batchId}/check`, jsonInit("POST", job));
+export const listAliases = () => request<Alias[]>("/api/aliases");
+export const addAlias = (body: { kind: Alias["kind"]; category: string; sheet?: string; column?: string; canonical: string; alias: string }) =>
+  request<Alias>("/api/aliases", jsonInit("POST", body));
+export const deleteAlias = (id: string) => request<{ status: string }>(`/api/aliases/${id}`, { method: "DELETE" });
+export const renameJob = (id: string, name: string) => request<SavedJob>(`/api/jobs/${id}`, jsonInit("PATCH", { name }));
+export const duplicateJob = (id: string) => request<SavedJob>(`/api/jobs/${id}/duplicate`, { method: "POST" });
+
+export async function downloadJob(job: SavedJob): Promise<void> {
+  const res = await fetch(`${API_BASE}/api/jobs/${job.id}/download`);
+  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
+  const url = URL.createObjectURL(await res.blob());
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${job.name}.json`;
+  a.click();
+  URL.revokeObjectURL(url);
 }
