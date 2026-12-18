@@ -1,0 +1,223 @@
+"""HTTP API: upload survey files, parse them, and show how each sheet was understood."""
+from __future__ import annotations
+
+import datetime as dt
+import hashlib
+import json
+import uuid
+from functools import lru_cache
+from pathlib import Path, PurePosixPath
+from typing import Any
+
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, File, Form, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from pydantic import BaseModel
+
+from . import config, db
+from .classify import guess_category, guess_district, load_aliases
+from .parser import SUPPORTED_EXTENSIONS, WorkbookResult
+from .parser.excel import analyze_grid, load_grids
+
+
+@asynccontextmanager
+async def lifespan(_: FastAPI):
+    db.init()
+    yield
+
+
+app = FastAPI(title="업무자료 자동 집계 API", version="0.1.0", lifespan=lifespan)
+app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
+
+
+def _now() -> str:
+    return dt.datetime.now().isoformat(timespec="seconds")
+
+
+def _new_id() -> str:
+    return uuid.uuid4().hex[:12]
+
+
+def _repair_name(name: str) -> str:
+    """Undo mojibake when a client sent CP949/UTF-8 bytes that were decoded as latin-1."""
+    if not any("\x80" <= ch <= "\xff" for ch in name) or any(ord(ch) > 0xFF for ch in name):
+        return name
+    raw = name.encode("latin-1")
+    for encoding in ("utf-8", "cp949"):
+        try:
+            return raw.decode(encoding)
+        except UnicodeDecodeError:
+            continue
+    return name
+
+
+def _parsed_path(file_id: str) -> Path:
+    return config.PARSED_DIR / f"{file_id}.json"
+
+
+def _grid_path(file_id: str) -> Path:
+    return config.PARSED_DIR / f"{file_id}.grid.json"
+
+
+def _read_json(path: Path) -> Any:
+    if not path.exists():
+        raise HTTPException(404, "분석 결과가 없는 파일이에요")
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+@lru_cache(maxsize=64)
+def _load_parsed(file_id: str) -> dict[str, Any]:
+    return _read_json(_parsed_path(file_id))
+
+
+@lru_cache(maxsize=8)
+def _load_grids(file_id: str) -> list[list[list[Any]]]:
+    return _read_json(_grid_path(file_id))
+
+
+def _sheet_summaries(parsed: dict[str, Any]) -> list[dict[str, Any]]:
+    out = []
+    for i, s in enumerate(parsed["sheets"]):
+        out.append({
+            "index": i,
+            "name": s["name"],
+            "state": s["state"],
+            "max_row": s["max_row"],
+            "max_col": s["max_col"],
+            "table_count": len(s["tables"]),
+            "total_row_count": sum(len(t["totals"]) for t in s["tables"]),
+            "error_count": len(s["errors"]),
+        })
+    return out
+
+
+def _file_out(row: dict[str, Any]) -> dict[str, Any]:
+    out = {k: row[k] for k in ("id", "name", "rel_path", "category", "district", "district_source", "warning",
+                               "status", "status_reason", "size", "sheet_count")}
+    out["sheets"] = _sheet_summaries(_load_parsed(row["id"])) if row["status"] == "parsed" else []
+    return out
+
+
+@app.get("/api/health")
+def health() -> dict[str, str]:
+    return {"status": "ok"}
+
+
+@app.post("/api/batches")
+def create_batch(files: list[UploadFile] = File(...), paths: list[str] | None = Form(None)) -> dict[str, Any]:
+    if len(files) > config.MAX_FILES_PER_BATCH * 2:
+        raise HTTPException(400, f"한 번에 올릴 수 있는 파일은 {config.MAX_FILES_PER_BATCH}개예요")
+    batch_id = _new_id()
+    db.execute("INSERT INTO batches (id, created_at) VALUES (?, ?)", batch_id, _now())
+    batch_dir = config.UPLOAD_DIR / batch_id
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    config.PARSED_DIR.mkdir(parents=True, exist_ok=True)
+    aliases = load_aliases()
+    seen_hashes: dict[str, str] = {}
+    parsed_count = 0
+
+    for i, upload in enumerate(files):
+        rel_path = _repair_name((paths[i] if paths and i < len(paths) and paths[i] else upload.filename) or "unnamed")
+        name = PurePosixPath(rel_path.replace("\\", "/")).name
+        file_id = _new_id()
+        data = upload.file.read()
+        digest = hashlib.sha256(data).hexdigest()
+        record = {"id": file_id, "batch_id": batch_id, "name": name, "rel_path": rel_path,
+                  "category": guess_category(rel_path, aliases), "district": None, "district_source": None,
+                  "warning": None, "status": "skipped", "status_reason": None, "size": len(data), "sha256": digest,
+                  "stored_path": None, "sheet_count": 0, "created_at": _now()}
+
+        ext = PurePosixPath(name).suffix.lower()
+        if name.startswith("~$"):
+            record["status_reason"] = "엑셀 잠금 파일이라 제외했어요"
+        elif ext not in SUPPORTED_EXTENSIONS:
+            record["status_reason"] = f"지원하지 않는 형식이에요 ({ext or '확장자 없음'})"
+        elif len(data) > config.MAX_FILE_BYTES:
+            record["status_reason"] = "50MB를 넘는 파일이에요"
+        elif parsed_count >= config.MAX_FILES_PER_BATCH:
+            record["status_reason"] = f"한 번에 {config.MAX_FILES_PER_BATCH}개까지만 분석해요"
+        elif digest in seen_hashes:
+            record["status_reason"] = f"'{seen_hashes[digest]}'와 같은 파일이에요"
+        else:
+            seen_hashes[digest] = name
+            stored = batch_dir / f"{file_id}{ext}"
+            stored.write_bytes(data)
+            record["stored_path"] = str(stored)
+            try:
+                grids = load_grids(stored)
+                result = WorkbookResult(name, [analyze_grid(g) for g in grids]).to_dict()
+                _parsed_path(file_id).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+                _grid_path(file_id).write_text(json.dumps([g.values for g in grids], ensure_ascii=False),
+                                               encoding="utf-8")
+                meta_values = [v for s in result["sheets"] for t in s["tables"] for v in t["meta"].values()]
+                guess = guess_district(name, meta_values, aliases)
+                record.update(status="parsed", sheet_count=len(result["sheets"]), district=guess.district,
+                              district_source=guess.source, warning=guess.warning)
+                parsed_count += 1
+            except Exception as exc:  # a broken workbook must not stop the rest of the batch
+                record.update(status="error", status_reason=f"읽지 못했어요: {exc}")
+
+        columns = list(record)
+        db.execute(f"INSERT INTO files ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
+                   *record.values())
+    return get_batch(batch_id)
+
+
+@app.get("/api/batches")
+def list_batches() -> list[dict[str, Any]]:
+    return db.rows(
+        "SELECT b.id, b.created_at, COUNT(f.id) AS file_count,"
+        " SUM(CASE WHEN f.status = 'parsed' THEN 1 ELSE 0 END) AS parsed_count"
+        " FROM batches b LEFT JOIN files f ON f.batch_id = b.id GROUP BY b.id ORDER BY b.created_at DESC"
+    )
+
+
+@app.get("/api/batches/{batch_id}")
+def get_batch(batch_id: str) -> dict[str, Any]:
+    batch = db.rows("SELECT * FROM batches WHERE id = ?", batch_id)
+    if not batch:
+        raise HTTPException(404, "업로드 묶음을 찾지 못했어요")
+    files = db.rows("SELECT * FROM files WHERE batch_id = ? ORDER BY category, district, name", batch_id)
+    return {**batch[0], "files": [_file_out(f) for f in files]}
+
+
+class FilePatch(BaseModel):
+    district: str | None = None
+    category: str | None = None
+
+
+@app.patch("/api/files/{file_id}")
+def patch_file(file_id: str, body: FilePatch) -> dict[str, Any]:
+    found = db.rows("SELECT * FROM files WHERE id = ?", file_id)
+    if not found:
+        raise HTTPException(404, "파일을 찾지 못했어요")
+    if body.district is not None:
+        db.execute("UPDATE files SET district = ?, district_source = '사용자 지정', warning = NULL WHERE id = ?",
+                   body.district, file_id)
+    if body.category is not None:
+        db.execute("UPDATE files SET category = ? WHERE id = ?", body.category, file_id)
+    return _file_out(db.rows("SELECT * FROM files WHERE id = ?", file_id)[0])
+
+
+@app.get("/api/files/{file_id}/sheets/{sheet_index}")
+def get_sheet(file_id: str, sheet_index: int, max_rows: int = 300) -> dict[str, Any]:
+    parsed = _load_parsed(file_id)
+    if not 0 <= sheet_index < len(parsed["sheets"]):
+        raise HTTPException(404, "시트를 찾지 못했어요")
+    sheet = parsed["sheets"][sheet_index]
+    shown = _load_grids(file_id)[sheet_index][:max_rows]
+    tables = []
+    for t in sheet["tables"]:
+        tables.append({
+            "index": t["index"], "title": t["title"], "meta": t["meta"], "header_rows": t["header_rows"],
+            "first_col": t["first_col"], "last_col": t["last_col"], "columns": t["columns"],
+            "data_row_count": len(t["rows"]), "totals": t["totals"], "excluded": t["excluded"],
+            "data_rows_preview": t["rows"][:20],
+        })
+    return {
+        "file_id": file_id, "index": sheet_index, "name": sheet["name"], "state": sheet["state"],
+        "max_row": sheet["max_row"], "max_col": sheet["max_col"], "shown_rows": len(shown),
+        "grid": shown, "row_kinds": sheet["row_kinds"],
+        "merged": [m for m in sheet["merged"] if m[0] <= max_rows], "errors": sheet["errors"], "tables": tables,
+    }

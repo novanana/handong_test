@@ -1,0 +1,10 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+/* The screens use fixed light colours, so the page stays light even when the OS is in dark mode. */
+body {
+  color: #171717;
+  background: #f8fafc;
+  font-family: "Pretendard", "Malgun Gothic", "Apple SD Gothic Neo", system-ui, sans-serif;
+}

@@ -1,0 +1,19 @@
+# backend
+backend/.venv/
+backend/storage/
+__pycache__/
+.pytest_cache/
+
+# frontend
+frontend/node_modules/
+frontend/.next/
+
+# Excel lock files and generated results
+~$*
+결과/
+
+# work data stays local (tests skip the 무안 cases when these are missing)
+CCTV조사/
+맨홀조사/
+연막조사/
+진단개선비용산출*.xlsx
