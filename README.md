@@ -2,7 +2,27 @@
 
 조사 엑셀(CCTV·맨홀·연막 등)을 올리면 시트마다 머리글·데이터·합계 행을 찾아 보여주고, 이후 단계에서 조건별 집계와 엑셀 내보내기를 합니다. 요구사항은 PRD(Claude Docs) 참고.
 
-현재 단계: **2단계 · 집계 엔진·엑셀 내보내기** (1단계 · 기반·엑셀 읽기 완료)
+현재 단계: **3단계 · 작업 재사용·열 매핑·검산** 준비 중 (1단계 엑셀 읽기, 2단계 집계·내보내기 완료)
+
+외부 AI API 없이 쓰는 도구입니다(2026-12-18 결정). 조건은 화면에서 고르고, 숫자는 코드가 계산하며, 반복 업무는 저장한 작업을 다시 실행합니다. 업무 데이터는 내 PC 밖으로 나가지 않습니다.
+
+## AI 채팅 (선택 기능, 기본 꺼짐)
+
+먼저 만들어 둔 Claude API 채팅 지시 기능은 기본으로 꺼져 있습니다. 백엔드를 `REPORT_ENABLE_CHAT=1`과 Claude API 키로 실행할 때만 집계 탭 오른쪽에 채팅창이 나타납니다. 정리 방식을 말로 지시하면 Claude가 조회 명세를 만들어 제안하고, **[적용]**을 눌러야 반영되며 **되돌리기**로 이전 명세로 돌아갑니다.
+
+- Claude는 도구 세 개만 씁니다: `get_columns`(열 이름·값 확인), `preview`(명세 실행 결과 확인), `propose_job`(화면에 제안). 숫자는 집계 엔진이 계산하고 Claude는 그 결과만 인용합니다.
+- 모델: `claude-opus-5-5`, effort `medium`. 환경변수 `REPORT_CHAT_MODEL`, `REPORT_CHAT_EFFORT`로 바꿀 수 있습니다. 안전 정책으로 거절되면 서버 측 기본 폴백 모델이 이어받습니다(`fallbacks: "default"`).
+- 대화는 SQLite에 덧붙이기만 합니다(이전 턴을 고치지 않음).
+
+```bash
+# 채팅을 켜고 API 키를 설정한 뒤 백엔드 실행 (PowerShell: $env:REPORT_ENABLE_CHAT="1"; $env:ANTHROPIC_API_KEY="sk-ant-...")
+export REPORT_ENABLE_CHAT=1
+export ANTHROPIC_API_KEY=sk-ant-...
+.venv/Scripts/python -m uvicorn app.main:app --port 8000
+
+# 지시 시나리오 20개 평가 (실제 API 호출, 비용 발생, 통과 기준 18/20)
+.venv/Scripts/python evals/chat_scenarios.py
+```
 
 ## 집계 (2단계)
 

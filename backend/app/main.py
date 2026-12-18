@@ -16,10 +16,11 @@ from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import Response
+from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
 from . import config, db
+from .assistant import AssistantUnavailable, chat_turn, get_client
 from .classify import guess_category, guess_district, load_aliases
 from .engine import Job, SourceFile, SpecError, run_job
 from .engine.export import export_job
@@ -346,3 +347,99 @@ def save_job(body: JobIn) -> dict[str, Any]:
 def delete_job(job_id: str) -> dict[str, str]:
     db.execute("DELETE FROM jobs WHERE id = ?", job_id)
     return {"status": "deleted"}
+
+
+# ---------------------------------------------------------------- stage 3: 채팅 지시
+
+
+@app.get("/api/assistant/status")
+def assistant_status() -> dict[str, Any]:
+    from .assistant.chat import MODEL
+
+    if not config.CHAT_ENABLED:
+        return {"enabled": False, "available": False, "model": MODEL,
+                "message": "AI 채팅은 꺼져 있어요 (REPORT_ENABLE_CHAT=1로 켤 수 있어요)."}
+    try:
+        get_client()
+        return {"enabled": True, "available": True, "model": MODEL, "message": None}
+    except AssistantUnavailable as exc:
+        return {"enabled": True, "available": False, "model": MODEL, "message": str(exc)}
+
+
+def _require_chat() -> None:
+    if not config.CHAT_ENABLED:
+        raise HTTPException(403, "AI 채팅은 꺼져 있어요. 백엔드를 REPORT_ENABLE_CHAT=1로 실행하면 켜져요.")
+
+
+@app.post("/api/batches/{batch_id}/chats")
+def create_chat(batch_id: str) -> dict[str, Any]:
+    _require_chat()
+    _source_files(batch_id)  # 404 when the batch does not exist
+    chat_id = _new_id()
+    db.execute("INSERT INTO chats (id, batch_id, messages, transcript, updated_at) VALUES (?, ?, '[]', '[]', ?)",
+               chat_id, batch_id, _now())
+    return {"id": chat_id, "batch_id": batch_id, "transcript": []}
+
+
+def _load_chat(chat_id: str) -> dict[str, Any]:
+    found = db.rows("SELECT * FROM chats WHERE id = ?", chat_id)
+    if not found:
+        raise HTTPException(404, "대화를 찾지 못했어요")
+    row = found[0]
+    return {**row, "messages": json.loads(row["messages"]), "transcript": json.loads(row["transcript"])}
+
+
+@app.get("/api/chats/{chat_id}")
+def get_chat(chat_id: str) -> dict[str, Any]:
+    chat = _load_chat(chat_id)
+    return {"id": chat["id"], "batch_id": chat["batch_id"], "transcript": chat["transcript"]}
+
+
+class ChatMessageIn(BaseModel):
+    text: str
+    job: Job | None = None
+
+
+@app.post("/api/chats/{chat_id}/messages")
+def post_chat_message(chat_id: str, body: ChatMessageIn) -> StreamingResponse:
+    _require_chat()
+    chat = _load_chat(chat_id)
+    if not body.text.strip():
+        raise HTTPException(400, "지시를 입력해 주세요")
+    files = _source_files(chat["batch_id"])
+    schema = batch_schema(chat["batch_id"])
+    districts = list(load_aliases()["districts"])
+    messages, transcript = chat["messages"], chat["transcript"]
+    transcript.append({"role": "user", "text": body.text})
+    reply: dict[str, Any] = {"role": "assistant", "text": "", "tools": [], "proposal": None, "error": None}
+    transcript.append(reply)
+
+    def save() -> None:
+        db.execute("UPDATE chats SET messages = ?, transcript = ?, updated_at = ? WHERE id = ?",
+                   json.dumps(messages, ensure_ascii=False, default=str),
+                   json.dumps(transcript, ensure_ascii=False, default=str), _now(), chat_id)
+
+    def events():
+        try:
+            client = get_client()
+            for event in chat_turn(messages, body.text, body.job.model_dump() if body.job else None, schema,
+                                   files, districts, client=client, save=save):
+                if event["type"] == "text":
+                    reply["text"] += event["text"]
+                elif event["type"] == "tool":
+                    reply["tools"].append({"label": event["label"], "ok": None, "detail": ""})
+                elif event["type"] == "tool_done" and reply["tools"]:
+                    reply["tools"][-1].update(ok=event["ok"], detail=event["detail"])
+                elif event["type"] == "proposal":
+                    reply["proposal"] = {"job": event["job"], "summary": event["summary"]}
+                elif event["type"] == "error":
+                    reply["error"] = event["message"]
+                save()
+                yield f"data: {json.dumps(event, ensure_ascii=False, default=str)}\n\n"
+        except AssistantUnavailable as exc:
+            reply["error"] = str(exc)
+            save()
+            yield f"data: {json.dumps({'type': 'error', 'message': str(exc)}, ensure_ascii=False)}\n\n"
+
+    return StreamingResponse(events(), media_type="text/event-stream",
+                             headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})

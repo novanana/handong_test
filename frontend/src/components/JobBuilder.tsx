@@ -1,6 +1,7 @@
 "use client";
 
 import { useEffect, useMemo, useState } from "react";
+import ChatPanel from "@/components/ChatPanel";
 import ResultPreview from "@/components/ResultPreview";
 import {
   FilterOp, Job, JobResult, OutputSheet, SavedJob, Schema, SchemaColumn, SchemaTable,
@@ -214,6 +215,7 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
   const [saved, setSaved] = useState<SavedJob[]>([]);
   const [showJson, setShowJson] = useState(false);
   const [jsonText, setJsonText] = useState("");
+  const [history, setHistory] = useState<Job[]>([]); // specs replaced by chat proposals, for 되돌리기
 
   useEffect(() => {
     getSchema(batchId).then((s) => {
@@ -239,11 +241,23 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
 
   const canRun = useMemo(() => job.sheets.length > 0 && job.sheets.every((s) => s.kind !== "aggregate" || s.measures.length > 0), [job]);
 
+  const applyJob = (next: Job, remember: boolean) => {
+    if (remember) setHistory((h) => [...h, job]);
+    setJob(next);
+    act("미리보기", async () => setResult(await runJob(batchId, next)));
+  };
+  const undo = () => {
+    const prev = history[history.length - 1];
+    if (!prev) return;
+    setHistory((h) => h.slice(0, -1));
+    applyJob(prev, false);
+  };
+
   if (!schema) return <p className="text-xs text-slate-500">{error ?? "열 정보를 불러오는 중…"}</p>;
 
   return (
     <div className="flex min-h-0 flex-1 gap-4">
-      <div className="w-[40rem] shrink-0 space-y-3 overflow-auto pr-1">
+      <div className="w-[34rem] shrink-0 space-y-3 overflow-auto pr-1">
         <div className="flex flex-wrap items-center gap-2 rounded-lg border border-slate-200 bg-white p-3 text-xs">
           <span className="text-slate-500">파일 이름</span>
           <input value={job.name} onChange={(e) => setJob({ ...job, name: e.target.value })} className={`${box} w-56`} />
@@ -311,6 +325,9 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
           {result ? <ResultPreview result={result} /> : <p className="text-xs text-slate-500">조건을 고르고 미리보기를 누르세요.</p>}
         </div>
       </div>
+
+      <ChatPanel batchId={batchId} job={job} onApply={(next) => applyJob(next, true)}
+        canUndo={history.length > 0} onUndo={undo} />
     </div>
   );
 }

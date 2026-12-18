@@ -17,3 +17,6 @@ CCTV조사/
 맨홀조사/
 연막조사/
 진단개선비용산출*.xlsx
+
+# chat eval outputs (contain model replies)
+backend/evals/result-*.json

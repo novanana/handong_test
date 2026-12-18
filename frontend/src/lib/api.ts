@@ -190,3 +190,45 @@ export async function exportJob(batchId: string, job: Job): Promise<void> {
 export const listJobs = () => request<SavedJob[]>("/api/jobs");
 export const saveJob = (name: string, spec: Job) => request<SavedJob>("/api/jobs", jsonInit("POST", { name, spec }));
 export const deleteJob = (id: string) => request<{ status: string }>(`/api/jobs/${id}`, { method: "DELETE" });
+
+// ---------------------------------------------------------------- stage 3: 채팅 지시
+
+export type ChatTool = { label: string; ok: boolean | null; detail: string };
+export type ChatEntry =
+  | { role: "user"; text: string }
+  | { role: "assistant"; text: string; tools: ChatTool[]; proposal: { job: Job; summary: string } | null; error: string | null };
+export type ChatEvent =
+  | { type: "text"; text: string }
+  | { type: "tool"; name: string; label: string }
+  | { type: "tool_done"; name: string; ok: boolean; detail: string }
+  | { type: "proposal"; job: Job; summary: string }
+  | { type: "error"; message: string }
+  | { type: "done" };
+
+export type AssistantStatus = { enabled: boolean; available: boolean; model: string; message: string | null };
+export const assistantStatus = () => request<AssistantStatus>("/api/assistant/status");
+export const createChat = (batchId: string) =>
+  request<{ id: string; transcript: ChatEntry[] }>(`/api/batches/${batchId}/chats`, { method: "POST" });
+export const getChat = (chatId: string) => request<{ id: string; transcript: ChatEntry[] }>(`/api/chats/${chatId}`);
+
+export async function sendChatMessage(chatId: string, text: string, job: Job, onEvent: (e: ChatEvent) => void) {
+  const res = await fetch(`${API_BASE}/api/chats/${chatId}/messages`, jsonInit("POST", { text, job }));
+  if (!res.ok || !res.body) {
+    const body = await res.json().catch(() => null);
+    throw new Error(body?.detail ?? `${res.status} ${res.statusText}`);
+  }
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let buffer = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    buffer += decoder.decode(value, { stream: true });
+    let cut: number;
+    while ((cut = buffer.indexOf("\n\n")) >= 0) {
+      const chunk = buffer.slice(0, cut);
+      buffer = buffer.slice(cut + 2);
+      if (chunk.startsWith("data: ")) onEvent(JSON.parse(chunk.slice(6)) as ChatEvent);
+    }
+  }
+}

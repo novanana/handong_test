@@ -35,6 +35,13 @@ CREATE TABLE IF NOT EXISTS jobs (
     spec TEXT NOT NULL,            -- 조회 명세 JSON (engine.spec.Job)
     updated_at TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS chats (
+    id TEXT PRIMARY KEY,
+    batch_id TEXT NOT NULL REFERENCES batches(id),
+    messages TEXT NOT NULL,        -- Claude API conversation, append-only
+    transcript TEXT NOT NULL,      -- what the screen shows: [{role, text, tools, proposal}]
+    updated_at TEXT NOT NULL
+);
 """
 
 
