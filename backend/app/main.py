@@ -1,17 +1,11 @@
 """HTTP API: upload survey files, parse them, and show how each sheet was understood."""
 from __future__ import annotations
 
-import datetime as dt
-import hashlib
 import json
-import uuid
-from functools import lru_cache
-from pathlib import Path, PurePosixPath
-from typing import Any, Literal
-
 from contextlib import asynccontextmanager
-
-from collections import Counter
+from functools import lru_cache
+from pathlib import Path
+from typing import Any, Literal
 from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, UploadFile
@@ -19,16 +13,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import Response, StreamingResponse
 from pydantic import BaseModel
 
-from . import config, db
+from . import config, db, service
 from .assistant import AssistantUnavailable, chat_turn, get_client
-from .classify import guess_category, guess_district, load_aliases
+from .classify import load_aliases
 from .engine import Job, SourceFile, SpecError, run_job
 from .engine.aliases import AliasBook
 from .engine.check import check_job
 from .engine.export import export_job
-from .engine.run import is_number, norm
-from .parser import SUPPORTED_EXTENSIONS, WorkbookResult
-from .parser.excel import analyze_grid, load_grids
 
 
 @asynccontextmanager
@@ -41,25 +32,8 @@ app = FastAPI(title="업무자료 자동 집계 API", version="0.1.0", lifespan=
 app.add_middleware(CORSMiddleware, allow_origins=config.CORS_ORIGINS, allow_methods=["*"], allow_headers=["*"])
 
 
-def _now() -> str:
-    return dt.datetime.now().isoformat(timespec="seconds")
-
-
-def _new_id() -> str:
-    return uuid.uuid4().hex[:12]
-
-
-def _repair_name(name: str) -> str:
-    """Undo mojibake when a client sent CP949/UTF-8 bytes that were decoded as latin-1."""
-    if not any("\x80" <= ch <= "\xff" for ch in name) or any(ord(ch) > 0xFF for ch in name):
-        return name
-    raw = name.encode("latin-1")
-    for encoding in ("utf-8", "cp949"):
-        try:
-            return raw.decode(encoding)
-        except UnicodeDecodeError:
-            continue
-    return name
+_now = service.now
+_new_id = service.new_id
 
 
 def _parsed_path(file_id: str) -> Path:
@@ -86,27 +60,8 @@ def _load_grids(file_id: str) -> list[list[list[Any]]]:
     return _read_json(_grid_path(file_id))
 
 
-def _sheet_summaries(parsed: dict[str, Any]) -> list[dict[str, Any]]:
-    out = []
-    for i, s in enumerate(parsed["sheets"]):
-        out.append({
-            "index": i,
-            "name": s["name"],
-            "state": s["state"],
-            "max_row": s["max_row"],
-            "max_col": s["max_col"],
-            "table_count": len(s["tables"]),
-            "total_row_count": sum(len(t["totals"]) for t in s["tables"]),
-            "error_count": len(s["errors"]),
-        })
-    return out
-
-
 def _file_out(row: dict[str, Any]) -> dict[str, Any]:
-    out = {k: row[k] for k in ("id", "name", "rel_path", "category", "district", "district_source", "warning",
-                               "status", "status_reason", "size", "sheet_count")}
-    out["sheets"] = _sheet_summaries(_load_parsed(row["id"])) if row["status"] == "parsed" else []
-    return out
+    return service.file_out(row, _load_parsed(row["id"]) if row["status"] == "parsed" else None)
 
 
 @app.get("/api/health")
@@ -116,58 +71,21 @@ def health() -> dict[str, str]:
 
 @app.post("/api/batches")
 def create_batch(files: list[UploadFile] = File(...), paths: list[str] | None = Form(None)) -> dict[str, Any]:
-    if len(files) > config.MAX_FILES_PER_BATCH * 2:
-        raise HTTPException(400, f"한 번에 올릴 수 있는 파일은 {config.MAX_FILES_PER_BATCH}개예요")
+    if len(files) > service.MAX_FILES_PER_BATCH * 2:
+        raise HTTPException(400, f"한 번에 올릴 수 있는 파일은 {service.MAX_FILES_PER_BATCH}개예요")
     batch_id = _new_id()
     db.execute("INSERT INTO batches (id, created_at) VALUES (?, ?)", batch_id, _now())
-    batch_dir = config.UPLOAD_DIR / batch_id
-    batch_dir.mkdir(parents=True, exist_ok=True)
     config.PARSED_DIR.mkdir(parents=True, exist_ok=True)
-    aliases = load_aliases()
-    seen_hashes: dict[str, str] = {}
-    parsed_count = 0
+    ingest = service.BatchIngest(load_aliases())
 
     for i, upload in enumerate(files):
-        rel_path = _repair_name((paths[i] if paths and i < len(paths) and paths[i] else upload.filename) or "unnamed")
-        name = PurePosixPath(rel_path.replace("\\", "/")).name
         file_id = _new_id()
-        data = upload.file.read()
-        digest = hashlib.sha256(data).hexdigest()
-        record = {"id": file_id, "batch_id": batch_id, "name": name, "rel_path": rel_path,
-                  "category": guess_category(rel_path, aliases), "district": None, "district_source": None,
-                  "warning": None, "status": "skipped", "status_reason": None, "size": len(data), "sha256": digest,
-                  "stored_path": None, "sheet_count": 0, "created_at": _now()}
-
-        ext = PurePosixPath(name).suffix.lower()
-        if name.startswith("~$"):
-            record["status_reason"] = "엑셀 잠금 파일이라 제외했어요"
-        elif ext not in SUPPORTED_EXTENSIONS:
-            record["status_reason"] = f"지원하지 않는 형식이에요 ({ext or '확장자 없음'})"
-        elif len(data) > config.MAX_FILE_BYTES:
-            record["status_reason"] = "50MB를 넘는 파일이에요"
-        elif parsed_count >= config.MAX_FILES_PER_BATCH:
-            record["status_reason"] = f"한 번에 {config.MAX_FILES_PER_BATCH}개까지만 분석해요"
-        elif digest in seen_hashes:
-            record["status_reason"] = f"'{seen_hashes[digest]}'와 같은 파일이에요"
-        else:
-            seen_hashes[digest] = name
-            stored = batch_dir / f"{file_id}{ext}"
-            stored.write_bytes(data)
-            record["stored_path"] = str(stored)
-            try:
-                grids = load_grids(stored)
-                result = WorkbookResult(name, [analyze_grid(g) for g in grids]).to_dict()
-                _parsed_path(file_id).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
-                _grid_path(file_id).write_text(json.dumps([g.values for g in grids], ensure_ascii=False),
-                                               encoding="utf-8")
-                meta_values = [v for s in result["sheets"] for t in s["tables"] for v in t["meta"].values()]
-                guess = guess_district(name, meta_values, aliases)
-                record.update(status="parsed", sheet_count=len(result["sheets"]), district=guess.district,
-                              district_source=guess.source, warning=guess.warning)
-                parsed_count += 1
-            except Exception as exc:  # a broken workbook must not stop the rest of the batch
-                record.update(status="error", status_reason=f"읽지 못했어요: {exc}")
-
+        rel_path = (paths[i] if paths and i < len(paths) and paths[i] else upload.filename) or "unnamed"
+        record, result, grids = ingest.add(rel_path, upload.file.read(), config.UPLOAD_DIR / batch_id / file_id)
+        if result is not None:
+            _parsed_path(file_id).write_text(json.dumps(result, ensure_ascii=False), encoding="utf-8")
+            _grid_path(file_id).write_text(json.dumps(grids, ensure_ascii=False), encoding="utf-8")
+        record = {"id": file_id, "batch_id": batch_id, "stored_path": None, **record, "created_at": _now()}
         columns = list(record)
         db.execute(f"INSERT INTO files ({', '.join(columns)}) VALUES ({', '.join('?' for _ in columns)})",
                    *record.values())
@@ -212,25 +130,10 @@ def patch_file(file_id: str, body: FilePatch) -> dict[str, Any]:
 
 @app.get("/api/files/{file_id}/sheets/{sheet_index}")
 def get_sheet(file_id: str, sheet_index: int, max_rows: int = 300) -> dict[str, Any]:
-    parsed = _load_parsed(file_id)
-    if not 0 <= sheet_index < len(parsed["sheets"]):
-        raise HTTPException(404, "시트를 찾지 못했어요")
-    sheet = parsed["sheets"][sheet_index]
-    shown = _load_grids(file_id)[sheet_index][:max_rows]
-    tables = []
-    for t in sheet["tables"]:
-        tables.append({
-            "index": t["index"], "title": t["title"], "meta": t["meta"], "header_rows": t["header_rows"],
-            "first_col": t["first_col"], "last_col": t["last_col"], "columns": t["columns"],
-            "data_row_count": len(t["rows"]), "totals": t["totals"], "excluded": t["excluded"],
-            "data_rows_preview": t["rows"][:20],
-        })
-    return {
-        "file_id": file_id, "index": sheet_index, "name": sheet["name"], "state": sheet["state"],
-        "max_row": sheet["max_row"], "max_col": sheet["max_col"], "shown_rows": len(shown),
-        "grid": shown, "row_kinds": sheet["row_kinds"],
-        "merged": [m for m in sheet["merged"] if m[0] <= max_rows], "errors": sheet["errors"], "tables": tables,
-    }
+    try:
+        return service.sheet_view(file_id, _load_parsed(file_id), _load_grids(file_id), sheet_index, max_rows)
+    except service.NotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
 
 
 # ---------------------------------------------------------------- stage 2: 집계
@@ -243,62 +146,10 @@ def _source_files(batch_id: str) -> list[SourceFile]:
     return [SourceFile(r["id"], r["name"], r["district"], r["category"], _load_parsed(r["id"])) for r in rows]
 
 
-def _column_profile(tables: list[dict[str, Any]], position_by_table: list[int | None]) -> dict[str, Any]:
-    """Describe one column across files: number/text, and the distinct text values for filter pickers."""
-    numbers = texts = 0
-    values: Counter = Counter()
-    for t, pos in zip(tables, position_by_table):
-        if pos is None:
-            continue
-        for r in t["rows"]:
-            v = r["values"][pos]
-            if v is None or v == "":
-                continue
-            if is_number(v):
-                numbers += 1
-                values[v] += 1
-            else:
-                texts += 1
-                values[norm(v)] += 1
-    kind = "empty" if not numbers and not texts else "number" if numbers and not texts else \
-        "text" if texts and not numbers else "mixed"
-    distinct = [v for v, _ in values.most_common(60)]
-    if kind == "number":
-        distinct = sorted(distinct)
-    return {"kind": kind, "values": distinct[:60], "distinct_count": len(values)}
-
-
 @app.get("/api/batches/{batch_id}/schema")
 def batch_schema(batch_id: str) -> dict[str, Any]:
     """Categories → sheets → tables → columns, merged over the files of each category."""
-    files = _source_files(batch_id)
-    out: dict[str, Any] = {}
-    for category in sorted({f.category or "기타" for f in files}):
-        group = [f for f in files if (f.category or "기타") == category]
-        sheets: dict[str, dict[str, Any]] = {}
-        for f in group:
-            for s in f.parsed["sheets"]:
-                entry = sheets.setdefault(s["name"], {"name": s["name"], "file_count": 0, "tables": {}})
-                entry["file_count"] += 1
-                for t in s["tables"]:
-                    entry["tables"].setdefault(t["index"], []).append(t)
-        sheet_list = []
-        for name, entry in sheets.items():
-            tables = []
-            for index, tlist in sorted(entry["tables"].items()):
-                first = tlist[0]
-                columns = []
-                for c in first["columns"]:
-                    positions = [next((i for i, x in enumerate(t["columns"]) if x["label"] == c["label"]), None)
-                                 for t in tlist]
-                    columns.append({"label": c["label"], "name": c["name"], **_column_profile(tlist, positions)})
-                tables.append({"index": index, "title": first["title"], "file_count": len(tlist),
-                               "data_rows": sum(len(t["rows"]) for t in tlist),
-                               "total_rows": sum(len(t["totals"]) for t in tlist), "columns": columns})
-            sheet_list.append({"name": name, "file_count": entry["file_count"], "tables": tables})
-        out[category] = {"file_count": len(group), "districts": sorted({f.district or "" for f in group}),
-                         "sheets": sheet_list}
-    return {"categories": out}
+    return service.build_schema(_source_files(batch_id))
 
 
 def _alias_book() -> AliasBook:
@@ -425,8 +276,9 @@ def list_aliases() -> list[dict[str, Any]]:
 
 @app.post("/api/aliases")
 def add_alias(body: AliasIn) -> dict[str, Any]:
-    if norm(body.canonical) == norm(body.alias):
-        raise HTTPException(400, "같은 이름끼리는 대응할 필요가 없어요")
+    problem = service.alias_problem(body.canonical, body.alias)
+    if problem:
+        raise HTTPException(400, problem)
     sheet = "" if body.kind == "sheet" else body.sheet
     column = body.column if body.kind == "value" else ""
     existing = db.rows("SELECT * FROM aliases WHERE kind = ? AND category = ? AND sheet = ? AND column_name = ?"
