@@ -1,6 +1,7 @@
 """HTTP API: upload survey files, parse them, and show how each sheet was understood."""
 from __future__ import annotations
 
+import base64
 import json
 from contextlib import asynccontextmanager
 from functools import lru_cache
@@ -255,6 +256,126 @@ def compare_batch_job(batch_id: str, body: CompareIn) -> dict[str, Any]:
     except service.NotFound as exc:
         raise HTTPException(404, str(exc)) from exc
     return service.comparison(_run(batch_id, body.job), base)
+
+
+# ---------------------------------------------------------------- stage 5: 보고서 양식·백업
+
+DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+def _templates(with_data: bool = False) -> list[dict[str, Any]]:
+    cols = "*" if with_data else "id, name, size, created_at, marks"
+    rows = db.rows(f"SELECT {cols} FROM templates ORDER BY created_at DESC")
+    return [{**r, "marks": json.loads(r["marks"])} for r in rows]
+
+
+def _insert_template(t: dict[str, Any]) -> None:
+    db.execute("INSERT OR REPLACE INTO templates (id, name, size, created_at, marks, data) VALUES (?, ?, ?, ?, ?, ?)",
+               t["id"], t["name"], t["size"], t["created_at"], json.dumps(t["marks"], ensure_ascii=False), t["data"])
+
+
+class TemplateIn(BaseModel):
+    name: str
+    data: str  # base64 of the .docx
+
+
+@app.get("/api/templates")
+def list_templates() -> list[dict[str, Any]]:
+    return _templates()
+
+
+@app.post("/api/templates")
+def add_template(body: TemplateIn) -> dict[str, Any]:
+    try:
+        data = base64.b64decode(body.data)
+        t = service.make_template(body.name, data)
+    except (ValueError, service.BadInput) as exc:
+        raise HTTPException(400, str(exc) if isinstance(exc, service.BadInput) else "파일을 읽지 못했어요") from exc
+    _insert_template({**t, "data": data})
+    return t
+
+
+@app.delete("/api/templates/{template_id}")
+def delete_template(template_id: str) -> dict[str, str]:
+    db.execute("DELETE FROM templates WHERE id = ?", template_id)
+    return {"status": "deleted"}
+
+
+class ReportIn(BaseModel):
+    job: Job
+    template_id: str | None = None  # None: the example template for this job
+    compare: str | None = "auto"    # auto | none | a run id (for .증감 / .직전 marks)
+
+
+def _report_inputs(batch_id: str, body: ReportIn):
+    result = _run(batch_id, body.job)
+    batch = db.rows("SELECT * FROM batches WHERE id = ?", batch_id)[0]
+    try:
+        base = service.pick_compare(_runs(), body.job.name, batch_id, body.compare)
+    except service.NotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    template = None
+    if body.template_id:
+        found = db.rows("SELECT data FROM templates WHERE id = ?", body.template_id)
+        if not found:
+            raise HTTPException(404, "양식을 찾지 못했어요")
+        template = found[0]["data"]
+    return result, batch, base, template
+
+
+@app.post("/api/batches/{batch_id}/report/check")
+def check_batch_report(batch_id: str, body: ReportIn) -> dict[str, Any]:
+    """보고서 점검: which marks of the template find a value, plus every name a template can use."""
+    return service.check_report(body.job.name, *_report_inputs(batch_id, body))
+
+
+@app.post("/api/batches/{batch_id}/report")
+def report_batch_job(batch_id: str, body: ReportIn) -> Response:
+    data, _ = service.build_report(body.job.name, *_report_inputs(batch_id, body))
+    filename = f"{body.job.name or '보고서'}.docx"
+    return Response(data, media_type=DOCX, headers={
+        "Content-Disposition": f"attachment; filename=\"report.docx\"; filename*=UTF-8''{quote(filename)}"})
+
+
+@app.post("/api/batches/{batch_id}/report/sample")
+def sample_batch_report(batch_id: str, body: ReportIn) -> Response:
+    """예시 양식: marks for this job's sheets, unfilled, for the user to edit in Word."""
+    from .engine.report import sample_template
+
+    data = sample_template(body.job.name, _run(batch_id, body.job), with_change=True)
+    filename = f"{body.job.name or '보고서'} 양식.docx"
+    return Response(data, media_type=DOCX, headers={
+        "Content-Disposition": f"attachment; filename=\"template.docx\"; filename*=UTF-8''{quote(filename)}"})
+
+
+@app.get("/api/backup")
+def get_backup() -> dict[str, Any]:
+    return service.make_backup(list_jobs(), list_aliases(), _runs(), _templates(with_data=True))
+
+
+@app.post("/api/backup")
+def restore_backup(body: dict[str, Any]) -> dict[str, int]:
+    """Adds what the file has; items with the same id are replaced, others are kept."""
+    try:
+        data = service.read_backup(body)
+    except service.BadInput as exc:
+        raise HTTPException(400, str(exc)) from exc
+    for j in data["jobs"]:
+        db.execute("DELETE FROM jobs WHERE name = ? AND id != ?", j["name"], j["id"])
+        db.execute("INSERT OR REPLACE INTO jobs (id, name, spec, updated_at) VALUES (?, ?, ?, ?)",
+                   j["id"], j["name"], json.dumps(j["spec"], ensure_ascii=False), j["updated_at"])
+    for a in data["aliases"]:
+        db.execute("INSERT OR IGNORE INTO aliases (id, kind, category, sheet, column_name, canonical, alias, created_at)"
+                   " VALUES (?, ?, ?, ?, ?, ?, ?, ?)", a["id"], a["kind"], a["category"], a["sheet"],
+                   a["column_name"], a["canonical"], a["alias"], a["created_at"])
+    for r in data["runs"]:
+        db.execute("INSERT OR REPLACE INTO runs (id, job_name, batch_id, batch_created_at, ran_at, check_status,"
+                   " sheet_titles, result) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", r["id"], r["job_name"], r["batch_id"],
+                   r["batch_created_at"], r["ran_at"], r["check_status"],
+                   json.dumps(r["sheet_titles"], ensure_ascii=False), json.dumps(r["result"], ensure_ascii=False))
+    for t in data["templates"]:
+        _insert_template(t)
+    return {k: len(v) for k, v in data.items()}
 
 
 class JobIn(BaseModel):

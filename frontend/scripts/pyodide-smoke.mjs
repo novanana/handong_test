@@ -55,6 +55,10 @@ const got = Object.fromEntries(sheet.rows.map((r) => [`${r.district} ${r.groups[
 const want = { "사창 200": 60.4, "사창 250": 93, "사창 300": 48, "둔전 200": 34.3, "영해 250": 4.5 };
 const xlsx = app.request("POST", `/api/batches/${up.data.id}/export`, job).toJs();
 lap("run + export");
+const reportBody = JSON.stringify({ job: JSON.parse(job), compare: "none" });
+const docx = app.request("POST", `/api/batches/${up.data.id}/report`, reportBody).toJs();
+const reportCheck = JSON.parse(app.request_json("POST", `/api/batches/${up.data.id}/report/check`, reportBody));
+lap("Word report");
 
 // state and batch round trip, as the worker does with IndexedDB
 const fresh = py.pyimport("app.browser").BrowserApp("/tmp/report2");
@@ -66,6 +70,8 @@ if (parsed !== 9) problems.push(`parsed ${parsed} files, expected 9`);
 if (JSON.stringify(got) !== JSON.stringify(want)) problems.push(`부분굴착(m) ${JSON.stringify(got)}`);
 if (run.data.check_status !== "ok") problems.push(`check ${run.data.check_status}`);
 if (!(xlsx instanceof Uint8Array) || xlsx[0] !== 0x50 || xlsx[1] !== 0x4b) problems.push("export is not an xlsx file");
+if (!(docx instanceof Uint8Array) || docx[0] !== 0x50) problems.push("report is not a docx file");
+if (reportCheck.status !== 200 || reportCheck.data.missing.length) problems.push(`report marks ${JSON.stringify(reportCheck)}`);
 if (rerun.data?.check_status !== "ok") problems.push("reloaded batch did not run");
-console.log(problems.length ? `FAIL\n- ${problems.join("\n- ")}` : `OK: PRD values match, xlsx ${xlsx.length} bytes`);
+console.log(problems.length ? `FAIL\n- ${problems.join("\n- ")}` : `OK: PRD values match, xlsx ${xlsx.length} bytes, docx ${docx.length} bytes`);
 process.exit(problems.length ? 1 : 0);

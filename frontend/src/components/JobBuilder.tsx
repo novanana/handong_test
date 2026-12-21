@@ -5,6 +5,7 @@ import AliasList from "@/components/AliasList";
 import ChatPanel from "@/components/ChatPanel";
 import MappingPanel, { issueKey } from "@/components/MappingPanel";
 import DrillPanel from "@/components/DrillPanel";
+import ReportPanel from "@/components/ReportPanel";
 import ResultPreview, { StatusBadge } from "@/components/ResultPreview";
 import {
   CheckIssue, Comparison, DrillResult, DrillTarget, FilterOp, Job, JobResult, OutputSheet, RunMeta, SavedJob, Schema,
@@ -515,6 +516,7 @@ export default function JobBuilder({ batchId, onOpenRow }: {
                   </ul>
                 </details>
               )}
+              <ReportPanel batchId={batchId} job={job} compare={baseRun} resultKey={result} />
               {drill && <DrillPanel drill={drill} onClose={() => setDrill(null)} onOpenRow={onOpenRow} />}
               <ResultPreview result={result} comparison={comparison} onDrill={openDrill} onOpenRow={onOpenRow} />
             </>

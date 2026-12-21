@@ -56,6 +56,14 @@ CREATE TABLE IF NOT EXISTS runs (
     sheet_titles TEXT NOT NULL,    -- JSON list
     result TEXT NOT NULL           -- engine.history.compact(result) JSON
 );
+CREATE TABLE IF NOT EXISTS templates (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    size INTEGER NOT NULL,
+    created_at TEXT NOT NULL,
+    marks TEXT NOT NULL,           -- JSON list of {{…}} names found in the file
+    data BLOB NOT NULL             -- the .docx itself
+);
 CREATE TABLE IF NOT EXISTS chats (
     id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL REFERENCES batches(id),

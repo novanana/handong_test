@@ -1,6 +1,7 @@
 // Puts everything the in-browser build needs under public/pyodide, so the site never loads code from elsewhere:
 //   - the Pyodide runtime (from the `pyodide` npm package)
-//   - the wheels the backend needs (pydantic, xlrd from the Pyodide release; openpyxl, et_xmlfile from PyPI)
+//   - the wheels the backend needs (pydantic, xlrd, lxml from the Pyodide release; openpyxl, et_xmlfile,
+//     python-docx from PyPI)
 //   - the backend's own Python sources (app-src.json), minus the server-only parts
 //   - the Web Worker (worker.mjs, transpiled from src/lib/py.worker.ts). It is served as a plain module file
 //     rather than bundled by Next, because Pyodide needs a module worker and Next bundles classic ones.
@@ -20,10 +21,11 @@ const pyodideDir = path.dirname(require.resolve("pyodide/package.json"));
 const { version } = require("pyodide/package.json");
 
 const CORE = ["pyodide.mjs", "pyodide.asm.mjs", "pyodide.asm.wasm", "python_stdlib.zip", "pyodide-lock.json"];
-const FROM_RELEASE = ["pydantic", "xlrd"]; // plus their dependencies, resolved from the lock file
+const FROM_RELEASE = ["pydantic", "xlrd", "lxml", "typing-extensions"]; // plus their dependencies, resolved from the lock file
 const FROM_PYPI = [
   ["openpyxl", "3.1.5"],
   ["et_xmlfile", "2.0.0"],
+  ["python_docx", "1.2.0"],
 ]; // same versions as backend/requirements.txt
 // server-only modules: FastAPI app, SQLite, the optional Claude chat
 const SKIP = new Set(["main.py", "db.py", "config.py", "assistant", "__pycache__"]);

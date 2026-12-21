@@ -138,7 +138,7 @@ async function handle(msg: WorkerCall): Promise<WorkerReply> {
   if (out.status !== 200) return { type: "error", id: msg.id, status: out.status, detail: out.detail };
   const method = msg.method.toUpperCase();
   if (method !== "GET") {
-    if (/^\/api\/(jobs|aliases|runs)/.test(msg.path)) await saveState();
+    if (/^\/api\/(jobs|aliases|runs|templates|backup)/.test(msg.path)) await saveState();
     else if (method === "PATCH") {
       const batchId = batchIdOf(msg.path);
       if (batchId) await saveBatch(batchId);

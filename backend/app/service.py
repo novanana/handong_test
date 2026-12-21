@@ -227,3 +227,90 @@ def comparison(result: dict[str, Any], base: dict[str, Any] | None) -> dict[str,
     if base is None:
         return {"base": None, "sheets": []}
     return {"base": run_meta(base), "sheets": compare(result, base["result"])}
+
+
+# ---------------------------------------------------------------- 보고서 양식·백업 (stage 5)
+
+MAX_TEMPLATE_BYTES = 10 * 1024 * 1024
+BACKUP_VERSION = 1
+
+
+class BadInput(ValueError):
+    """The user sent something unusable (the message is shown to the user)."""
+
+
+def make_template(name: str, data: bytes) -> dict[str, Any]:
+    from .engine.report import template_marks
+
+    if len(data) > MAX_TEMPLATE_BYTES:
+        raise BadInput("양식 파일은 10MB까지 올릴 수 있어요")
+    try:
+        marks = template_marks(data)
+    except Exception as exc:  # not a .docx (old .doc, a renamed file, a broken zip)
+        raise BadInput("Word(.docx) 파일만 양식으로 쓸 수 있어요. .doc 파일은 Word에서 .docx로 저장해 주세요") from exc
+    clean = (name or "양식").strip() or "양식"
+    return {"id": new_id(), "name": clean, "size": len(data), "created_at": now(), "marks": marks}
+
+
+def template_meta(t: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in t.items() if k != "data"}
+
+
+def pick_compare(runs: list[dict[str, Any]], job_name: str, batch_id: str, choice: str | None) -> dict[str, Any] | None:
+    """choice: 'none' | 'auto' (default) | a run id."""
+    if choice == "none":
+        return None
+    return pick_base(runs, job_name, batch_id, None if choice in (None, "", "auto") else choice)
+
+
+def report_values_for(job_name: str, result: dict[str, Any], batch: dict[str, Any],
+                      base: dict[str, Any] | None) -> dict[str, Any]:
+    from .engine.report import report_values
+
+    return report_values(job_name, result, base["result"] if base else None, batch.get("created_at"),
+                         base["ran_at"] if base else None)
+
+
+def build_report(job_name: str, result: dict[str, Any], batch: dict[str, Any], base: dict[str, Any] | None,
+                 template: bytes | None) -> tuple[bytes, dict[str, Any]]:
+    """The filled Word file; without a template, the example template for this job is filled."""
+    from .engine.report import fill_template, sample_template
+
+    values = report_values_for(job_name, result, batch, base)
+    source = template if template is not None else sample_template(job_name, result, with_change=True)
+    return fill_template(source, values, result)
+
+
+def check_report(job_name: str, result: dict[str, Any], batch: dict[str, Any], base: dict[str, Any] | None,
+                 template: bytes | None) -> dict[str, Any]:
+    from .engine.report import check_template, fmt, fmt_delta, sample_template
+
+    values = report_values_for(job_name, result, batch, base)
+    source = template if template is not None else sample_template(job_name, result, with_change=True)
+    out = check_template(source, values, result)
+    out["base"] = run_meta(base) if base else None
+    out["values"] = [{"name": k, "value": fmt_delta(v) if k.endswith(".증감") else fmt(v)} for k, v in values.items()]
+    out["tables"] = [s["title"] for s in result["sheets"]]
+    return out
+
+
+def make_backup(jobs: list, aliases: list, runs: list, templates: list[dict[str, Any]]) -> dict[str, Any]:
+    """Everything worth keeping between uploads (not the uploads themselves): one JSON file."""
+    import base64
+
+    return {"app": "업무자료 자동 집계", "version": BACKUP_VERSION, "created_at": now(), "jobs": jobs,
+            "aliases": aliases, "runs": runs,
+            "templates": [{**template_meta(t), "data": base64.b64encode(t["data"]).decode("ascii")} for t in templates]}
+
+
+def read_backup(data: Any) -> dict[str, list[dict[str, Any]]]:
+    import base64
+
+    if not isinstance(data, dict) or data.get("version") != BACKUP_VERSION:
+        raise BadInput("이 앱의 백업 파일이 아니에요")
+    try:
+        templates = [{**t, "data": base64.b64decode(t["data"])} for t in data.get("templates", [])]
+        return {"jobs": list(data.get("jobs", [])), "aliases": list(data.get("aliases", [])),
+                "runs": list(data.get("runs", [])), "templates": templates}
+    except (KeyError, TypeError, ValueError) as exc:
+        raise BadInput("백업 파일이 손상됐어요") from exc

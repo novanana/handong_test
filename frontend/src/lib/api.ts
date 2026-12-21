@@ -363,3 +363,62 @@ export const listRuns = (jobName?: string) =>
 export const deleteRun = (id: string) => request<{ status: string }>(`/api/runs/${id}`, { method: "DELETE" });
 export const compareJob = (batchId: string, job: Job, runId?: string | null) =>
   request<Comparison>(`/api/batches/${batchId}/compare`, jsonInit("POST", { job, run_id: runId ?? null }));
+
+// ---------------------------------------------------------------- stage 5: 보고서 양식·백업
+
+export type ReportTemplate = { id: string; name: string; size: number; created_at: string; marks: string[] };
+export type ReportMark = { name: string; kind: "value" | "table"; found: boolean; value: string | null };
+export type ReportCheck = {
+  marks: ReportMark[];
+  missing: string[];
+  base: RunMeta | null;
+  values: { name: string; value: string }[];
+  tables: string[];
+};
+export type ReportOptions = { templateId: string | null; compare: string }; // compare: auto | none | a run id
+
+const DOCX = "application/vnd.openxmlformats-officedocument.wordprocessingml.document";
+
+async function toBase64(file: Blob): Promise<string> {
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  let text = "";
+  for (let i = 0; i < bytes.length; i += 0x8000) text += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
+  return btoa(text);
+}
+
+const reportBody = (job: Job, o: ReportOptions) => ({ job, template_id: o.templateId, compare: o.compare });
+
+export const listTemplates = () => request<ReportTemplate[]>("/api/templates");
+export async function uploadTemplate(file: File): Promise<ReportTemplate> {
+  return request<ReportTemplate>("/api/templates", jsonInit("POST", {
+    name: file.name.replace(/\.docx$/i, ""), data: await toBase64(file),
+  }));
+}
+export const deleteTemplate = (id: string) => request<{ status: string }>(`/api/templates/${id}`, { method: "DELETE" });
+export const checkReport = (batchId: string, job: Job, o: ReportOptions) =>
+  request<ReportCheck>(`/api/batches/${batchId}/report/check`, jsonInit("POST", reportBody(job, o)));
+
+export async function downloadReport(batchId: string, job: Job, o: ReportOptions): Promise<void> {
+  saveBlob(await download(`/api/batches/${batchId}/report`, jsonInit("POST", reportBody(job, o)), DOCX),
+    `${job.name || "보고서"}.docx`);
+}
+export async function downloadSampleTemplate(batchId: string, job: Job): Promise<void> {
+  saveBlob(await download(`/api/batches/${batchId}/report/sample`, jsonInit("POST", reportBody(job, { templateId: null, compare: "none" })), DOCX),
+    `${job.name || "보고서"} 양식.docx`);
+}
+
+export type BackupCounts = { jobs: number; aliases: number; runs: number; templates: number };
+export async function downloadBackup(): Promise<void> {
+  const data = await request<unknown>("/api/backup");
+  const day = new Date().toISOString().slice(0, 10);
+  saveBlob(new Blob([JSON.stringify(data)], { type: "application/json" }), `업무자료 백업 ${day}.json`);
+}
+export async function restoreBackup(file: File): Promise<BackupCounts> {
+  let data: unknown;
+  try {
+    data = JSON.parse(await file.text());
+  } catch {
+    throw new Error("이 앱의 백업 파일이 아니에요");
+  }
+  return request<BackupCounts>("/api/backup", jsonInit("POST", data));
+}

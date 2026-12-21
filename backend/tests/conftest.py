@@ -11,12 +11,21 @@ MUAN_DIR = Path(__file__).resolve().parents[2]
 SURVEY_FOLDERS = ["CCTV조사", "맨홀조사", "연막조사"]
 
 
+def _readable(f: Path) -> bool:
+    try:
+        f.read_bytes()
+        return True
+    except OSError:
+        return False
+
+
 def muan_files(include_lock_files: bool = False) -> list[Path]:
     files = []
     for folder in SURVEY_FOLDERS:
         for f in sorted((MUAN_DIR / folder).glob("*.xls*")):
-            if include_lock_files or not f.name.startswith("~$"):
-                files.append(f)
+            if f.name.startswith("~$") and not (include_lock_files and _readable(f)):
+                continue  # a lock file of a workbook open in Excel right now cannot even be read
+            files.append(f)
     return files
 
 

@@ -8,6 +8,7 @@ Runs unchanged under CPython, which is how tests/test_browser.py checks it.
 """
 from __future__ import annotations
 
+import base64
 import json
 import re
 from pathlib import Path
@@ -47,6 +48,7 @@ class BrowserApp:
         self.jobs: dict[str, dict[str, Any]] = {}
         self.aliases: dict[str, dict[str, Any]] = {}
         self.runs: dict[str, dict[str, Any]] = {}
+        self.templates: dict[str, dict[str, Any]] = {}  # with "data": the .docx bytes
         self.query: dict[str, str] = {}
         self.routes: list[tuple[str, re.Pattern, Callable]] = [
             ("GET", re.compile(r"/api/health"), lambda b: {"status": "ok"}),
@@ -69,6 +71,14 @@ class BrowserApp:
             ("POST", re.compile(r"/api/batches/(\w+)/compare"), self.compare),
             ("GET", re.compile(r"/api/runs"), lambda b: self.list_runs()),
             ("DELETE", re.compile(r"/api/runs/(\w+)"), self.delete_run),
+            ("GET", re.compile(r"/api/templates"), lambda b: self.list_templates()),
+            ("POST", re.compile(r"/api/templates"), self.add_template),
+            ("DELETE", re.compile(r"/api/templates/(\w+)"), self.delete_template),
+            ("POST", re.compile(r"/api/batches/(\w+)/report/check"), self.check_report),
+            ("POST", re.compile(r"/api/batches/(\w+)/report"), self.report),
+            ("POST", re.compile(r"/api/batches/(\w+)/report/sample"), self.sample_report),
+            ("GET", re.compile(r"/api/backup"), lambda b: self.backup()),
+            ("POST", re.compile(r"/api/backup"), self.restore),
             ("GET", re.compile(r"/api/aliases"), lambda b: self.list_aliases()),
             ("POST", re.compile(r"/api/aliases"), self.add_alias),
             ("DELETE", re.compile(r"/api/aliases/(\w+)"), self.delete_alias),
@@ -117,13 +127,16 @@ class BrowserApp:
 
     def dump_state(self) -> str:
         return json.dumps({"jobs": list(self.jobs.values()), "aliases": list(self.aliases.values()),
-                           "runs": list(self.runs.values())}, ensure_ascii=False, default=str)
+                           "runs": list(self.runs.values()),
+                           "templates": [{**service.template_meta(t), "data": base64.b64encode(t["data"]).decode()}
+                                         for t in self.templates.values()]}, ensure_ascii=False, default=str)
 
     def load_state(self, text: str) -> None:
         state = json.loads(text) if text else {}
         self.jobs = {j["id"]: j for j in state.get("jobs", [])}
         self.aliases = {a["id"]: a for a in state.get("aliases", [])}
         self.runs = {r["id"]: r for r in state.get("runs", [])}
+        self.templates = {t["id"]: {**t, "data": base64.b64decode(t["data"])} for t in state.get("templates", [])}
 
     def dump_batch(self, batch_id: str) -> str:
         batch = self.batches[batch_id]
@@ -366,3 +379,78 @@ class BrowserApp:
     def delete_alias(self, body: Any, alias_id: str) -> dict[str, str]:
         self.aliases.pop(alias_id, None)
         return {"status": "deleted"}
+
+    # ------------------------------------------------------------ 보고서 양식·백업
+
+    def list_templates(self) -> list[dict[str, Any]]:
+        return [service.template_meta(t) for t in sorted(self.templates.values(), key=lambda t: t["created_at"],
+                                                          reverse=True)]
+
+    def add_template(self, body: Any) -> dict[str, Any]:
+        body = body or {}
+        try:
+            data = base64.b64decode(body.get("data") or "")
+            t = service.make_template(body.get("name") or "", data)
+        except service.BadInput as exc:
+            raise ApiError(400, str(exc)) from exc
+        except ValueError as exc:
+            raise ApiError(400, "파일을 읽지 못했어요") from exc
+        self.templates[t["id"]] = {**t, "data": data}
+        return t
+
+    def delete_template(self, body: Any, template_id: str) -> dict[str, str]:
+        self.templates.pop(template_id, None)
+        return {"status": "deleted"}
+
+    def _report_inputs(self, body: Any, batch_id: str):
+        body = body or {}
+        job = self._job(body.get("job"))
+        result = self._run(batch_id, job)
+        try:
+            base = service.pick_compare(list(self.runs.values()), job.name, batch_id, body.get("compare", "auto"))
+        except service.NotFound as exc:
+            raise ApiError(404, str(exc)) from exc
+        template = None
+        if body.get("template_id"):
+            if body["template_id"] not in self.templates:
+                raise ApiError(404, "양식을 찾지 못했어요")
+            template = self.templates[body["template_id"]]["data"]
+        return job, (result, self.batches[batch_id], base, template)
+
+    def check_report(self, body: Any, batch_id: str) -> dict[str, Any]:
+        job, args = self._report_inputs(body, batch_id)
+        return service.check_report(job.name, *args)
+
+    def report(self, body: Any, batch_id: str) -> bytes:
+        job, args = self._report_inputs(body, batch_id)
+        return service.build_report(job.name, *args)[0]
+
+    def sample_report(self, body: Any, batch_id: str) -> bytes:
+        from .engine.report import sample_template
+
+        job = self._job((body or {}).get("job"))
+        return sample_template(job.name, self._run(batch_id, job), with_change=True)
+
+    def backup(self) -> dict[str, Any]:
+        return service.make_backup(self.list_jobs(), self.list_aliases(), list(self.runs.values()),
+                                   list(self.templates.values()))
+
+    def restore(self, body: Any) -> dict[str, int]:
+        try:
+            data = service.read_backup(body)
+        except service.BadInput as exc:
+            raise ApiError(400, str(exc)) from exc
+        for j in data["jobs"]:
+            for other in [o["id"] for o in self.jobs.values() if o["name"] == j["name"] and o["id"] != j["id"]]:
+                del self.jobs[other]  # one job per name, as on the server
+            self.jobs[j["id"]] = j
+        for a in data["aliases"]:
+            key = tuple(a[k] for k in ("kind", "category", "sheet", "column_name", "canonical", "alias"))
+            if not any(tuple(x[k] for k in ("kind", "category", "sheet", "column_name", "canonical", "alias")) == key
+                       for x in self.aliases.values()):
+                self.aliases[a["id"]] = a
+        for r in data["runs"]:
+            self.runs[r["id"]] = r
+        for t in data["templates"]:
+            self.templates[t["id"]] = t
+        return {k: len(v) for k, v in data.items()}
