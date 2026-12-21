@@ -2,6 +2,7 @@
 # GitHub Pages at https://<owner>.github.io/<repository>/.
 name: Deploy to GitHub Pages
 
+# Runs only when code changes (an empty commit does not trigger it); "Run workflow" in the Actions tab runs it by hand.
 on:
   push:
     branches: [main]
