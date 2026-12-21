@@ -24,7 +24,7 @@ const OP_LABEL: Record<FilterOp, string> = {
 };
 const box = "rounded-md border border-slate-300 bg-white px-2 py-1 text-xs";
 
-function emptySheet(schema: Schema): OutputSheet {
+export function emptySheet(schema: Schema): OutputSheet {
   const category = Object.keys(schema.categories)[0] ?? "";
   const sheet = schema.categories[category]?.sheets.find((s) => s.tables.some((t) => t.total_rows > 0))
     ?? schema.categories[category]?.sheets[0];
@@ -58,8 +58,8 @@ function Chips({ options, selected, onToggle }: {
 
 const toggle = <T,>(list: T[], v: T) => (list.includes(v) ? list.filter((x) => x !== v) : [...list, v]);
 
-function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
-  sheet: OutputSheet; schema: Schema; onChange: (s: OutputSheet) => void; onRemove: () => void; onCopy: () => void;
+export function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
+  sheet: OutputSheet; schema: Schema; onChange: (s: OutputSheet) => void; onRemove?: () => void; onCopy?: () => void;
 }) {
   const cat = schema.categories[sheet.source.category];
   const sheets = cat?.sheets ?? [];
@@ -90,8 +90,8 @@ function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
         <select value={sheet.kind} onChange={(e) => set({ kind: e.target.value as OutputSheet["kind"] })} className={box}>
           {Object.entries(KIND_LABEL).map(([k, v]) => <option key={k} value={k}>{v}</option>)}
         </select>
-        <button type="button" onClick={onCopy} className="ml-auto text-sky-700 hover:underline">시트 복사</button>
-        <button type="button" onClick={onRemove} className="text-rose-600 hover:underline">시트 삭제</button>
+        {onCopy && <button type="button" onClick={onCopy} className="ml-auto text-sky-700 hover:underline">시트 복사</button>}
+        {onRemove && <button type="button" onClick={onRemove} className="text-rose-600 hover:underline">시트 삭제</button>}
       </div>
 
       <div className="flex flex-wrap items-center gap-2">
@@ -247,11 +247,12 @@ function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
 }
 
 /** A job JSON written by hand may leave out lists the engine treats as empty: fill them in so the editor can show it. */
-function withDefaults(raw: unknown): Job {
+export function withDefaults(raw: unknown): Job {
   const job = raw as Partial<Job> | null;
   if (!job || !Array.isArray(job.sheets)) throw new Error("sheets가 없어요");
   return {
     name: job.name ?? "",
+    auto_run: !!job.auto_run,
     sheets: job.sheets.map((s) => ({
       ...s,
       source: { ...s.source, table: s.source?.table ?? 0 },
@@ -268,9 +269,10 @@ function runText(r: RunMeta): string {
   return `${r.ran_at.replace("T", " ").slice(0, 16)} 내려받음 · 자료 ${r.batch_created_at.replace("T", " ").slice(0, 16)}`;
 }
 
-export default function JobBuilder({ batchId, onOpenRow }: {
+export default function JobBuilder({ batchId, onOpenRow, requested }: {
   batchId: string;
   onOpenRow?: (fileId: string, sheetIndex: number, row: number) => void;
+  requested?: { job: Job; nonce: number } | null; // a job opened from 자동 집계
 }) {
   const [schema, setSchema] = useState<Schema | null>(null);
   const [job, setJob] = useState<Job>({ name: "집계", sheets: [] });
@@ -300,6 +302,14 @@ export default function JobBuilder({ batchId, onOpenRow }: {
   }, [batchId]);
 
   useEffect(() => setJsonText(JSON.stringify(job, null, 2)), [job]);
+  useEffect(() => {
+    if (!requested) return;
+    setJob(withDefaults(requested.job));
+    setIssues(null);
+    setDismissed(new Set());
+    preview(withDefaults(requested.job), new Set());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [requested?.nonce]);
 
   const act = async (label: string, fn: () => Promise<void>) => {
     setBusy(label);
@@ -395,6 +405,10 @@ export default function JobBuilder({ batchId, onOpenRow }: {
             onClick={() => act("저장", async () => { await saveJob(job.name, job); setSaved(await listJobs()); })}>
             작업 저장
           </button>
+          <label className="flex items-center gap-1 text-slate-600" title="저장하면, 자료를 올릴 때마다 자동 집계 탭에서 바로 실행돼요">
+            <input type="checkbox" checked={!!job.auto_run} onChange={(e) => setJob({ ...job, auto_run: e.target.checked })} />
+            업로드할 때 자동 실행
+          </label>
           {current && (
             <>
               <button type="button" className="text-sky-700 hover:underline"

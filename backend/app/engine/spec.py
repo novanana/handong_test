@@ -51,3 +51,4 @@ class OutputSheet(BaseModel):
 class Job(BaseModel):
     name: str = "집계"
     sheets: list[OutputSheet]
+    auto_run: bool = False  # 자동 집계 조건: run on every upload and shown first on the batch page

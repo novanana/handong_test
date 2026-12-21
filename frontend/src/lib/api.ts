@@ -123,7 +123,7 @@ export type OutputSheet = {
 };
 /** aggregate sheets: one bar/point per result row, one series per measure (indexes into measures) */
 export type SheetChart = { type: "bar" | "line"; measures: number[] };
-export type Job = { name: string; sheets: OutputSheet[] };
+export type Job = { name: string; sheets: OutputSheet[]; auto_run?: boolean }; // auto_run: 업로드할 때 자동 실행
 
 export type SchemaColumn = {
   label: string;

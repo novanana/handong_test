@@ -2,9 +2,10 @@
 
 import Link from "next/link";
 import { useCallback, useEffect, useMemo, useState } from "react";
+import AutoRunPanel from "@/components/AutoRunPanel";
 import JobBuilder from "@/components/JobBuilder";
 import SheetView, { Legend } from "@/components/SheetView";
-import { Batch, FileItem, SheetDetail, getBatch, getSheet, patchFile } from "@/lib/api";
+import { Batch, FileItem, Job, SheetDetail, getBatch, getSheet, listJobs, patchFile } from "@/lib/api";
 
 function DistrictEditor({ file, onSaved }: { file: FileItem; onSaved: (f: FileItem) => void }) {
   const [editing, setEditing] = useState(false);
@@ -36,7 +37,9 @@ export default function BatchView({ id }: { id: string }) {
   const [sheetIndex, setSheetIndex] = useState(0);
   const [sheet, setSheet] = useState<SheetDetail | null>(null);
   const [loadingSheet, setLoadingSheet] = useState(false);
-  const [view, setView] = useState<"sheets" | "aggregate">("sheets");
+  const [view, setView] = useState<"auto" | "sheets" | "aggregate">("sheets");
+  const [backTo, setBackTo] = useState<"auto" | "aggregate">("aggregate"); // where 근거 추적 returns to
+  const [requested, setRequested] = useState<{ job: Job; nonce: number } | null>(null); // 자동 집계 → 집계 화면
   // 근거 추적: a source row opened from the 집계 screen, highlighted in the sheet view
   const [target, setTarget] = useState<{ fileId: string; sheetIndex: number; row: number } | null>(null);
 
@@ -48,6 +51,8 @@ export default function BatchView({ id }: { id: string }) {
         if (first) setFileId(first.id);
       })
       .catch((e) => setError(e.message));
+    // with 자동 집계 conditions saved, their results are what the upload is for: open them first
+    listJobs().then((jobs) => { if (jobs.some((j) => j.spec.auto_run)) setView("auto"); }).catch(() => {});
   }, [id]);
 
   const file = batch?.files.find((f) => f.id === fileId) ?? null;
@@ -106,7 +111,7 @@ export default function BatchView({ id }: { id: string }) {
         </div>
         <div className="flex items-center gap-4">
           <div className="flex rounded-md border border-slate-300 bg-white p-0.5 text-xs">
-            {([["sheets", "시트 보기"], ["aggregate", "집계"]] as const).map(([key, label]) => (
+            {([["auto", "자동 집계"], ["sheets", "시트 보기"], ["aggregate", "집계"]] as const).map(([key, label]) => (
               <button key={key} type="button" onClick={() => setView(key)}
                 className={`rounded px-3 py-1 ${view === key ? "bg-sky-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}>
                 {label}
@@ -119,7 +124,13 @@ export default function BatchView({ id }: { id: string }) {
 
       {/* kept mounted while the sheet view is open, so a source row can be checked without losing the result */}
       <div className={view === "aggregate" ? "flex min-h-0 flex-1" : "hidden"}>
-        <JobBuilder batchId={batch.id} onOpenRow={openSource} />
+        <JobBuilder batchId={batch.id} onOpenRow={(f, i, r) => { setBackTo("aggregate"); openSource(f, i, r); }}
+          requested={requested} />
+      </div>
+      <div className={view === "auto" ? "flex min-h-0 flex-1" : "hidden"}>
+        <AutoRunPanel batchId={batch.id}
+          onOpenJob={(job) => { setRequested({ job, nonce: Date.now() }); setView("aggregate"); }}
+          onOpenRow={(f, i, r) => { setBackTo("auto"); openSource(f, i, r); }} />
       </div>
 
       <div className={`min-h-0 flex-1 gap-4 ${view === "sheets" ? "flex" : "hidden"}`}>
@@ -180,8 +191,8 @@ export default function BatchView({ id }: { id: string }) {
           {target && target.fileId === fileId && target.sheetIndex === sheetIndex && (
             <p className="flex items-center gap-3 rounded-md bg-sky-50 px-2 py-1 text-xs text-sky-900">
               집계에 들어간 원본 행: {target.row}행
-              <button type="button" className="font-semibold text-sky-700 hover:underline" onClick={() => setView("aggregate")}>
-                ← 집계로 돌아가기
+              <button type="button" className="font-semibold text-sky-700 hover:underline" onClick={() => setView(backTo)}>
+                ← {backTo === "auto" ? "자동 집계" : "집계"}로 돌아가기
               </button>
             </p>
           )}
