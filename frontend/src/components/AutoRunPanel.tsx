@@ -2,10 +2,11 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { SheetEditor, emptySheet } from "@/components/JobBuilder";
+import { SheetEditor, emptySheet, withDefaults } from "@/components/JobBuilder";
 import ResultPreview, { StatusBadge } from "@/components/ResultPreview";
 import {
-  Job, JobResult, OutputSheet, SavedJob, Schema, downloadReport, exportJob, getSchema, listJobs, runJob, saveJob,
+  Job, JobResult, OutputSheet, SavedJob, Schema, deleteJob, downloadReport, exportJob, getSchema, listJobs, renameJob,
+  runJob, saveJob,
 } from "@/lib/api";
 
 type OpenRow = (fileId: string, sheetIndex: number, row: number) => void;
@@ -17,6 +18,9 @@ const PRESETS: { kind: OutputSheet["kind"]; text: string; hint: string }[] = [
   { kind: "list", text: "조건에 맞는 행 목록", hint: "조건에 맞는 데이터 행을 그대로 나열해요" },
   { kind: "aggregate", text: "조건에 맞는 행 합산", hint: "조건에 맞는 행을 분구·묶음별로 더해요" },
 ];
+
+const withoutKey = <T,>(o: Record<string, T>, key: string) =>
+  Object.fromEntries(Object.entries(o).filter(([k]) => k !== key)) as Record<string, T>;
 
 /** Excel sheet names: at most 31 characters, none of []:*?/\ */
 const sheetTitle = (name: string) => name.replace(/[[\]:*?/\\]/g, " ").trim().slice(0, 31) || "결과";
@@ -35,6 +39,7 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
   const [active, setActive] = useState<string[]>([]); // job ids run on this upload, in the order shown
   const [creating, setCreating] = useState(false);
+  const [editing, setEditing] = useState<SavedJob | null>(null); // the condition open in the form, null = a new one
   const [name, setName] = useState("");
   const [draft, setDraft] = useState<OutputSheet | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
@@ -96,24 +101,64 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
     setDraft({ ...base, kind });
   };
 
+  const closeForm = () => {
+    setCreating(false);
+    setEditing(null);
+    setDraft(null);
+    setName("");
+  };
+
+  const startEdit = (j: SavedJob) => {
+    if (j.spec.sheets.length !== 1) {
+      // a condition with several result sheets is edited in the 집계 screen, which shows them all
+      onOpenJob(j.spec);
+      return;
+    }
+    setEditing(j);
+    setCreating(true);
+    setName(j.name);
+    setDraft(withDefaults(j.spec).sheets[0]);
+    setError(null);
+  };
+
   const saveDraft = () => act("조건 저장", async () => {
     if (!draft) throw new Error("만들 방식을 먼저 고르세요");
     const clean = name.trim();
     if (!clean) throw new Error("조건 이름을 적어 주세요");
     if (draft.kind === "aggregate" && !draft.measures.length) throw new Error("합산 방식에는 합산 열이 하나 이상 필요해요");
-    if (jobs?.some((j) => j.name === clean) && !window.confirm(`'${clean}' 작업이 이미 있어요. 이 조건으로 바꿀까요?`)) return;
+    const clash = jobs?.find((j) => j.name === clean && j.id !== editing?.id);
+    if (clash && editing) throw new Error(`'${clean}' 이름의 조건이 이미 있어요. 다른 이름을 적어 주세요`);
+    if (clash && !window.confirm(`'${clean}' 작업이 이미 있어요. 이 조건으로 바꿀까요?`)) return;
     const title = /^시트\d+$/.test(draft.title) ? sheetTitle(clean) : draft.title;
-    const spec: Job = { name: clean, auto_run: true, sheets: [{ ...draft, title }] };
+    if (editing && editing.name !== clean) await renameJob(editing.id, clean);
+    const spec: Job = { ...(editing?.spec ?? { auto_run: true }), name: clean, sheets: [{ ...draft, title }] };
     const saved = await saveJob(clean, spec);
     const list = await listJobs();
     setJobs(list);
     setActive((a) => (a.includes(saved.id) ? a : [...a, saved.id]));
-    setCreating(false);
-    setDraft(null);
-    setName("");
-    const result = await runJob(batchId, spec);
-    setOutcomes((o) => ({ ...o, [clean]: { result, error: null } }));
+    if (editing && editing.name !== clean) {
+      setOutcomes((o) => withoutKey(o, editing.name));
+    }
+    closeForm();
+    setOutcomes((o) => ({ ...o, [clean]: { result: null, error: null } }));
+    try {
+      const result = await runJob(batchId, spec);
+      setOutcomes((o) => ({ ...o, [clean]: { result, error: null } }));
+    } catch (e) {
+      setOutcomes((o) => ({ ...o, [clean]: { result: null, error: e instanceof Error ? e.message : String(e) } }));
+    }
   });
+
+  const remove = (j: SavedJob) => {
+    if (!window.confirm(`'${j.name}' 조건을 지울까요?\n지우면 다음 업로드 목록에서도 빠져요. 내려받은 엑셀과 실행 이력은 남아요.`)) return;
+    act("조건 삭제", async () => {
+      await deleteJob(j.id);
+      setJobs(await listJobs());
+      setActive((a) => a.filter((x) => x !== j.id));
+      setOutcomes((o) => withoutKey(o, j.name));
+      if (editing?.id === j.id) closeForm();
+    });
+  };
 
   if (!jobs || !schema) return <p className="p-2 text-xs text-slate-500">{error ?? "저장한 조건을 불러오는 중…"}</p>;
   const auto = active.map((id) => jobs.find((j) => j.id === id)).filter((j): j is SavedJob => !!j);
@@ -138,7 +183,7 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
       {creating && (
         <section className="space-y-3 rounded-lg border border-sky-200 bg-sky-50/40 p-3">
           <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-slate-900">새 조건</span>
+            <span className="font-semibold text-slate-900">{editing ? `'${editing.name}' 조건 수정` : "새 조건"}</span>
             <input className={`${box} w-64`} placeholder="조건 이름 (예: 조건A · summary 합계)" value={name}
               onChange={(e) => {
                 // the result sheet is named after the condition until the user names it otherwise
@@ -148,8 +193,8 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
                 setName(e.target.value);
               }} aria-label="조건 이름" />
             <span className="flex-1" />
-            {auto.length > 0 && <button type="button" className="text-slate-500 hover:underline"
-              onClick={() => { setCreating(false); setDraft(null); }}>닫기</button>}
+            {(auto.length > 0 || editing) && <button type="button" className="text-slate-500 hover:underline"
+              onClick={closeForm}>{editing ? "취소" : "닫기"}</button>}
           </div>
           <div>
             <p className="mb-1 text-slate-600">무엇을 집계할까요?</p>
@@ -176,7 +221,7 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
               <div className="flex items-center gap-2">
                 <button type="button" disabled={!!busy} onClick={saveDraft}
                   className="rounded-md bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700 disabled:opacity-50">
-                  {busy === "조건 저장" ? "저장하는 중…" : "조건 저장하고 실행"}
+                  {busy === "조건 저장" ? "저장하는 중…" : editing ? "수정 저장하고 실행" : "조건 저장하고 실행"}
                 </button>
                 <span className="text-slate-500">저장한 조건은 &apos;작업&apos;으로도 보여서 집계 화면에서 더 고칠 수 있어요.</span>
               </div>
@@ -200,9 +245,12 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
               <button type="button" disabled={!out?.result || !!busy}
                 onClick={() => act("보고서", () => downloadReport(batchId, j.spec, { templateId: null, compare: "auto" }))}
                 className="rounded border border-slate-300 px-2 py-1 hover:bg-slate-50 disabled:opacity-50">Word 보고서</button>
+              <button type="button" onClick={() => startEdit(j)} className="text-sky-700 hover:underline"
+                title={j.spec.sheets.length > 1 ? "결과 시트가 여러 개라 집계 화면에서 고쳐요" : undefined}>수정</button>
               <button type="button" onClick={() => onOpenJob(j.spec)} className="text-sky-700 hover:underline">집계 화면에서 열기</button>
               <button type="button" onClick={() => setActive((a) => a.filter((x) => x !== j.id))}
-                className="text-slate-400 hover:text-rose-600" title="이 자료의 결과에서만 빠지고, 조건은 그대로 남아요">이 자료에서 빼기</button>
+                className="text-slate-400 hover:text-slate-700" title="이 자료의 결과에서만 빠지고, 조건은 그대로 남아요">이 자료에서 빼기</button>
+              <button type="button" onClick={() => remove(j)} className="text-rose-600 hover:underline">삭제</button>
             </div>
             {out?.error && (
               <p className="rounded bg-rose-50 p-2 text-rose-700">
@@ -224,6 +272,8 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
                 <span className="text-slate-400">시트 {j.spec.sheets.length}개</span>
                 <button type="button" disabled={!!busy} onClick={() => addToUpload(j)}
                   className="text-sky-700 hover:underline">이 자료에 실행</button>
+                <button type="button" onClick={() => startEdit(j)} className="text-sky-700 hover:underline">수정</button>
+                <button type="button" onClick={() => remove(j)} className="text-rose-600 hover:underline">삭제</button>
               </li>
             ))}
           </ul>
