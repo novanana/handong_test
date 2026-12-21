@@ -2,7 +2,8 @@
 
 import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { SavedJob, listJobs, saveJob, uploadFiles } from "@/lib/api";
+import ConditionForm from "@/components/ConditionForm";
+import { SavedJob, Schema, deleteJob, getSchema, listBatches, listJobs, saveJob, uploadFiles } from "@/lib/api";
 
 type Picked = { file: File; path: string };
 
@@ -34,6 +35,10 @@ export default function UploadPanel() {
   // 집계 조건 to run on this upload; the ones marked auto_run start ticked, and the choice becomes the next default
   const [jobs, setJobs] = useState<SavedJob[]>([]);
   const [chosen, setChosen] = useState<Set<string>>(new Set());
+  // 조건 수정: the sheets and columns come from the newest upload, as there is none on this screen yet
+  const [editing, setEditing] = useState<SavedJob | null>(null);
+  const [schema, setSchema] = useState<{ value: Schema | null; note: string } | null>(null);
+  const [condError, setCondError] = useState<string | null>(null);
 
   useEffect(() => {
     listJobs().then((list) => {
@@ -41,6 +46,34 @@ export default function UploadPanel() {
       setChosen(new Set(list.filter((j) => j.spec.auto_run).map((j) => j.id)));
     }).catch(() => {});
   }, []);
+
+  const startEdit = async (j: SavedJob) => {
+    setCondError(null);
+    if (!schema) {
+      try {
+        const newest = (await listBatches())[0];
+        setSchema(newest
+          ? { value: await getSchema(newest.id), note: `(시트·열 목록은 ${newest.created_at.replace("T", " ").slice(0, 16)}에 올린 자료 기준이에요)` }
+          : { value: null, note: "" });
+      } catch {
+        setSchema({ value: null, note: "" });
+      }
+    }
+    setEditing(j);
+  };
+
+  const removeJob = async (j: SavedJob) => {
+    if (!window.confirm(`'${j.name}' 조건을 지울까요?\n내려받은 엑셀과 실행 이력은 남아요.`)) return;
+    setCondError(null);
+    try {
+      await deleteJob(j.id);
+      setJobs((list) => list.filter((x) => x.id !== j.id));
+      setChosen((c) => { const next = new Set(c); next.delete(j.id); return next; });
+      if (editing?.id === j.id) setEditing(null);
+    } catch (e) {
+      setCondError(e instanceof Error ? e.message : String(e));
+    }
+  };
 
   const toggleJob = (id: string) => setChosen((c) => {
     const next = new Set(c);
@@ -132,31 +165,6 @@ export default function UploadPanel() {
               </li>
             ))}
           </ul>
-          <div className="mt-4 rounded-md border border-slate-200 p-3">
-            <h2 className="text-sm font-semibold text-slate-700">적용할 집계 조건</h2>
-            {jobs.length ? (
-              <>
-                <ul className="mt-2 space-y-1 text-sm">
-                  {jobs.map((j) => (
-                    <li key={j.id}>
-                      <label className="flex items-center gap-2 text-slate-700">
-                        <input type="checkbox" checked={chosen.has(j.id)} onChange={() => toggleJob(j.id)} />
-                        {j.name}
-                        <span className="text-xs text-slate-400">
-                          {j.spec.sheets.map((s) => `${s.source.category} ${s.source.sheet}`).filter((v, i, a) => a.indexOf(v) === i).join(", ")}
-                        </span>
-                      </label>
-                    </li>
-                  ))}
-                </ul>
-                <p className="mt-2 text-xs text-slate-500">
-                  고른 조건은 올리자마자 실행돼요. 이번에 고른 조합은 다음 업로드 때도 미리 선택돼 있어요.
-                </p>
-              </>
-            ) : (
-              <p className="mt-1 text-xs text-slate-500">저장한 조건이 없어요. 올린 뒤 [자동 집계] 탭에서 만들 수 있어요.</p>
-            )}
-          </div>
           <button type="button" onClick={submit} disabled={busy}
             className="mt-4 w-full rounded-md bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-60">
             {busy ? "분석하는 중…" : "올리고 분석하기"}
@@ -164,6 +172,43 @@ export default function UploadPanel() {
           {error && <p className="mt-2 text-sm text-rose-600">{error}</p>}
         </div>
       )}
+
+      <div className="mt-4 rounded-md border border-slate-200 p-3">
+        <h2 className="text-sm font-semibold text-slate-700">적용할 집계 조건</h2>
+        {jobs.length ? (
+          <>
+            <ul className="mt-2 space-y-1 text-sm">
+              {jobs.map((j) => (
+                <li key={j.id} className="flex items-center gap-2">
+                  <label className="flex items-center gap-2 text-slate-700">
+                    <input type="checkbox" checked={chosen.has(j.id)} onChange={() => toggleJob(j.id)} />
+                    {j.name}
+                    <span className="text-xs text-slate-400">
+                      {j.spec.sheets.map((s) => `${s.source.category} ${s.source.sheet}`).filter((v, i, a) => a.indexOf(v) === i).join(", ")}
+                    </span>
+                  </label>
+                  <span className="flex-1" />
+                  <button type="button" onClick={() => startEdit(j)} className="text-xs text-sky-700 hover:underline">수정</button>
+                  <button type="button" onClick={() => removeJob(j)} className="text-xs text-rose-600 hover:underline">삭제</button>
+                </li>
+              ))}
+            </ul>
+            <p className="mt-2 text-xs text-slate-500">
+              고른 조건은 올리자마자 실행돼요. 이번에 고른 조합은 다음 업로드 때도 미리 선택돼 있어요.
+            </p>
+          </>
+        ) : (
+          <p className="mt-1 text-xs text-slate-500">저장한 조건이 없어요. 자료를 올린 뒤 [조건 집계] 탭에서 만들 수 있어요.</p>
+        )}
+        {condError && <p className="mt-2 text-xs text-rose-600">{condError}</p>}
+        {editing && schema && (
+          <div className="mt-3">
+            <ConditionForm key={editing.id} schema={schema.value} schemaNote={schema.note} jobs={jobs} editing={editing}
+              saveLabel="수정 저장" onClose={() => setEditing(null)}
+              onSaved={async () => { setJobs(await listJobs()); setEditing(null); }} />
+          </div>
+        )}
+      </div>
     </section>
   );
 }

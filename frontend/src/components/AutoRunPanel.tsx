@@ -2,28 +2,17 @@
 
 import { useCallback, useEffect, useState } from "react";
 
-import { SheetEditor, emptySheet, withDefaults } from "@/components/JobBuilder";
+import ConditionForm from "@/components/ConditionForm";
 import ResultPreview, { StatusBadge } from "@/components/ResultPreview";
 import {
-  Job, JobResult, OutputSheet, SavedJob, Schema, deleteJob, downloadReport, exportJob, getSchema, listJobs, renameJob,
-  runJob, saveJob,
+  Job, JobResult, SavedJob, Schema, deleteJob, downloadReport, exportJob, getSchema, listJobs, runJob,
 } from "@/lib/api";
 
 type OpenRow = (fileId: string, sheetIndex: number, row: number) => void;
 type Outcome = { result: JobResult | null; error: string | null };
 
-const box = "rounded-md border border-slate-300 bg-white px-2 py-1 text-xs";
-const PRESETS: { kind: OutputSheet["kind"]; text: string; hint: string }[] = [
-  { kind: "totals", text: "합계 행만 모으기", hint: "파일마다 그 시트의 합계 행만 모아요 (예: summary 시트의 합계)" },
-  { kind: "list", text: "조건에 맞는 행 목록", hint: "조건에 맞는 데이터 행을 그대로 나열해요" },
-  { kind: "aggregate", text: "조건에 맞는 행 합산", hint: "조건에 맞는 행을 분구·묶음별로 더해요" },
-];
-
 const withoutKey = <T,>(o: Record<string, T>, key: string) =>
   Object.fromEntries(Object.entries(o).filter(([k]) => k !== key)) as Record<string, T>;
-
-/** Excel sheet names: at most 31 characters, none of []:*?/\ */
-const sheetTitle = (name: string) => name.replace(/[[\]:*?/\\]/g, " ").trim().slice(0, 31) || "결과";
 
 /** 조건 집계: the 집계 조건 chosen on upload (or, for a batch opened later, those marked auto_run) are run on this upload
  * as soon as the page opens; others can be added for this upload, and new ones are made here from one condition (which
@@ -40,8 +29,6 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
   const [active, setActive] = useState<string[]>([]); // job ids run on this upload, in the order shown
   const [creating, setCreating] = useState(false);
   const [editing, setEditing] = useState<SavedJob | null>(null); // the condition open in the form, null = a new one
-  const [name, setName] = useState("");
-  const [draft, setDraft] = useState<OutputSheet | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
 
@@ -95,17 +82,9 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
     if (!outcomes[j.name]?.result) runAll([j]);
   };
 
-  const startDraft = (kind: OutputSheet["kind"]) => {
-    if (!schema) return;
-    const base = draft ?? { ...emptySheet(schema), title: sheetTitle(name) };
-    setDraft({ ...base, kind });
-  };
-
   const closeForm = () => {
     setCreating(false);
     setEditing(null);
-    setDraft(null);
-    setName("");
   };
 
   const startEdit = (j: SavedJob) => {
@@ -116,38 +95,16 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
     }
     setEditing(j);
     setCreating(true);
-    setName(j.name);
-    setDraft(withDefaults(j.spec).sheets[0]);
     setError(null);
   };
 
-  const saveDraft = () => act("조건 저장", async () => {
-    if (!draft) throw new Error("만들 방식을 먼저 고르세요");
-    const clean = name.trim();
-    if (!clean) throw new Error("조건 이름을 적어 주세요");
-    if (draft.kind === "aggregate" && !draft.measures.length) throw new Error("합산 방식에는 합산 열이 하나 이상 필요해요");
-    const clash = jobs?.find((j) => j.name === clean && j.id !== editing?.id);
-    if (clash && editing) throw new Error(`'${clean}' 이름의 조건이 이미 있어요. 다른 이름을 적어 주세요`);
-    if (clash && !window.confirm(`'${clean}' 작업이 이미 있어요. 이 조건으로 바꿀까요?`)) return;
-    const title = /^시트\d+$/.test(draft.title) ? sheetTitle(clean) : draft.title;
-    if (editing && editing.name !== clean) await renameJob(editing.id, clean);
-    const spec: Job = { ...(editing?.spec ?? { auto_run: true }), name: clean, sheets: [{ ...draft, title }] };
-    const saved = await saveJob(clean, spec);
-    const list = await listJobs();
-    setJobs(list);
+  const onSaved = async (saved: SavedJob, spec: Job, renamedFrom: string | null) => {
+    setJobs(await listJobs());
     setActive((a) => (a.includes(saved.id) ? a : [...a, saved.id]));
-    if (editing && editing.name !== clean) {
-      setOutcomes((o) => withoutKey(o, editing.name));
-    }
+    if (renamedFrom) setOutcomes((o) => withoutKey(o, renamedFrom));
     closeForm();
-    setOutcomes((o) => ({ ...o, [clean]: { result: null, error: null } }));
-    try {
-      const result = await runJob(batchId, spec);
-      setOutcomes((o) => ({ ...o, [clean]: { result, error: null } }));
-    } catch (e) {
-      setOutcomes((o) => ({ ...o, [clean]: { result: null, error: e instanceof Error ? e.message : String(e) } }));
-    }
-  });
+    await runAll([{ ...saved, spec }]);
+  };
 
   const remove = (j: SavedJob) => {
     if (!window.confirm(`'${j.name}' 조건을 지울까요?\n지우면 다음 업로드 목록에서도 빠져요. 내려받은 엑셀과 실행 이력은 남아요.`)) return;
@@ -181,53 +138,9 @@ export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }
       {error && <p className="rounded-md bg-rose-50 p-2 text-rose-700">{error}</p>}
 
       {creating && (
-        <section className="space-y-3 rounded-lg border border-sky-200 bg-sky-50/40 p-3">
-          <div className="flex flex-wrap items-center gap-2">
-            <span className="font-semibold text-slate-900">{editing ? `'${editing.name}' 조건 수정` : "새 조건"}</span>
-            <input className={`${box} w-64`} placeholder="조건 이름 (예: 조건A · summary 합계)" value={name}
-              onChange={(e) => {
-                // the result sheet is named after the condition until the user names it otherwise
-                if (draft && (draft.title === sheetTitle(name) || /^시트\d+$/.test(draft.title))) {
-                  setDraft({ ...draft, title: sheetTitle(e.target.value) });
-                }
-                setName(e.target.value);
-              }} aria-label="조건 이름" />
-            <span className="flex-1" />
-            {(auto.length > 0 || editing) && <button type="button" className="text-slate-500 hover:underline"
-              onClick={closeForm}>{editing ? "취소" : "닫기"}</button>}
-          </div>
-          <div>
-            <p className="mb-1 text-slate-600">무엇을 집계할까요?</p>
-            <div className="flex flex-wrap gap-2">
-              {PRESETS.map((p) => (
-                <button key={p.kind} type="button" onClick={() => startDraft(p.kind)} title={p.hint}
-                  className={`rounded-md border px-3 py-1.5 text-left ${draft?.kind === p.kind
-                    ? "border-sky-500 bg-white text-sky-800 ring-1 ring-sky-500" : "border-slate-300 bg-white hover:bg-slate-50"}`}>
-                  <span className="block font-semibold">{p.text}</span>
-                  <span className="block text-[11px] text-slate-500">{p.hint}</span>
-                </button>
-              ))}
-            </div>
-          </div>
-          {draft && (
-            <>
-              <p className="text-slate-600">
-                원본(조사 종류·시트·표)을 고르세요.
-                {draft.kind === "totals" ? " 합계 행이 있는 표만 결과가 나와요. 보여 줄 열을 고르지 않으면 모든 열이 들어가요."
-                  : draft.kind === "list" ? " 조건을 추가하면 그 조건에 맞는 행만 나와요."
-                    : " 조건과 묶음 기준, 합산 열을 고르세요."}
-              </p>
-              <SheetEditor sheet={draft} schema={schema} onChange={setDraft} />
-              <div className="flex items-center gap-2">
-                <button type="button" disabled={!!busy} onClick={saveDraft}
-                  className="rounded-md bg-sky-600 px-3 py-1.5 font-semibold text-white hover:bg-sky-700 disabled:opacity-50">
-                  {busy === "조건 저장" ? "저장하는 중…" : editing ? "수정 저장하고 실행" : "조건 저장하고 실행"}
-                </button>
-                <span className="text-slate-500">저장한 조건은 &apos;작업&apos;으로도 보여서 집계 화면에서 더 고칠 수 있어요.</span>
-              </div>
-            </>
-          )}
-        </section>
+        <ConditionForm key={editing?.id ?? "new"} schema={schema} jobs={jobs} editing={editing}
+          saveLabel={editing ? "수정 저장하고 실행" : "조건 저장하고 실행"} onSaved={onSaved}
+          onClose={auto.length > 0 || editing ? closeForm : undefined} />
       )}
 
       {auto.map((j) => {
