@@ -1,8 +1,8 @@
 "use client";
 
-import { useRef, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
-import { uploadFiles } from "@/lib/api";
+import { SavedJob, listJobs, saveJob, uploadFiles } from "@/lib/api";
 
 type Picked = { file: File; path: string };
 
@@ -31,6 +31,22 @@ export default function UploadPanel() {
   const [dragging, setDragging] = useState(false);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  // 집계 조건 to run on this upload; the ones marked auto_run start ticked, and the choice becomes the next default
+  const [jobs, setJobs] = useState<SavedJob[]>([]);
+  const [chosen, setChosen] = useState<Set<string>>(new Set());
+
+  useEffect(() => {
+    listJobs().then((list) => {
+      setJobs(list);
+      setChosen(new Set(list.filter((j) => j.spec.auto_run).map((j) => j.id)));
+    }).catch(() => {});
+  }, []);
+
+  const toggleJob = (id: string) => setChosen((c) => {
+    const next = new Set(c);
+    if (next.has(id)) next.delete(id); else next.add(id);
+    return next;
+  });
 
   const add = (items: Picked[]) =>
     setPicked((prev) => {
@@ -55,7 +71,12 @@ export default function UploadPanel() {
     setError(null);
     try {
       const batch = await uploadFiles(picked);
-      router.push(`/batch?id=${batch.id}`);
+      for (const j of jobs) {
+        const on = chosen.has(j.id);
+        if (!!j.spec.auto_run !== on) await saveJob(j.name, { ...j.spec, auto_run: on }).catch(() => {});
+      }
+      const ids = jobs.filter((j) => chosen.has(j.id)).map((j) => j.id);
+      router.push(`/batch?id=${batch.id}&run=${ids.join(",")}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);
@@ -111,6 +132,31 @@ export default function UploadPanel() {
               </li>
             ))}
           </ul>
+          <div className="mt-4 rounded-md border border-slate-200 p-3">
+            <h2 className="text-sm font-semibold text-slate-700">적용할 집계 조건</h2>
+            {jobs.length ? (
+              <>
+                <ul className="mt-2 space-y-1 text-sm">
+                  {jobs.map((j) => (
+                    <li key={j.id}>
+                      <label className="flex items-center gap-2 text-slate-700">
+                        <input type="checkbox" checked={chosen.has(j.id)} onChange={() => toggleJob(j.id)} />
+                        {j.name}
+                        <span className="text-xs text-slate-400">
+                          {j.spec.sheets.map((s) => `${s.source.category} ${s.source.sheet}`).filter((v, i, a) => a.indexOf(v) === i).join(", ")}
+                        </span>
+                      </label>
+                    </li>
+                  ))}
+                </ul>
+                <p className="mt-2 text-xs text-slate-500">
+                  고른 조건은 올리자마자 실행돼요. 이번에 고른 조합은 다음 업로드 때도 미리 선택돼 있어요.
+                </p>
+              </>
+            ) : (
+              <p className="mt-1 text-xs text-slate-500">저장한 조건이 없어요. 올린 뒤 [자동 집계] 탭에서 만들 수 있어요.</p>
+            )}
+          </div>
           <button type="button" onClick={submit} disabled={busy}
             className="mt-4 w-full rounded-md bg-sky-600 px-4 py-2 text-sm font-semibold text-white hover:bg-sky-700 disabled:opacity-60">
             {busy ? "분석하는 중…" : "올리고 분석하기"}

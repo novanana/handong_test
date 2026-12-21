@@ -30,7 +30,7 @@ function DistrictEditor({ file, onSaved }: { file: FileItem; onSaved: (f: FileIt
   );
 }
 
-export default function BatchView({ id }: { id: string }) {
+export default function BatchView({ id, runIds }: { id: string; runIds: string[] | null }) {
   const [batch, setBatch] = useState<Batch | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fileId, setFileId] = useState<string | null>(null);
@@ -52,7 +52,13 @@ export default function BatchView({ id }: { id: string }) {
       })
       .catch((e) => setError(e.message));
     // with 자동 집계 conditions saved, their results are what the upload is for: open them first
-    listJobs().then((jobs) => { if (jobs.some((j) => j.spec.auto_run)) setView("auto"); }).catch(() => {});
+    if (runIds) {
+      if (runIds.length) setView("auto");
+    } else {
+      listJobs().then((jobs) => { if (jobs.some((j) => j.spec.auto_run)) setView("auto"); }).catch(() => {});
+    }
+    // runIds comes from the address and only matters when the page opens
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
   const file = batch?.files.find((f) => f.id === fileId) ?? null;
@@ -111,7 +117,7 @@ export default function BatchView({ id }: { id: string }) {
         </div>
         <div className="flex items-center gap-4">
           <div className="flex rounded-md border border-slate-300 bg-white p-0.5 text-xs">
-            {([["auto", "자동 집계"], ["sheets", "시트 보기"], ["aggregate", "집계"]] as const).map(([key, label]) => (
+            {([["auto", "조건 집계"], ["sheets", "시트 보기"], ["aggregate", "집계"]] as const).map(([key, label]) => (
               <button key={key} type="button" onClick={() => setView(key)}
                 className={`rounded px-3 py-1 ${view === key ? "bg-sky-600 text-white" : "text-slate-700 hover:bg-slate-100"}`}>
                 {label}
@@ -128,7 +134,7 @@ export default function BatchView({ id }: { id: string }) {
           requested={requested} />
       </div>
       <div className={view === "auto" ? "flex min-h-0 flex-1" : "hidden"}>
-        <AutoRunPanel batchId={batch.id}
+        <AutoRunPanel batchId={batch.id} selected={runIds}
           onOpenJob={(job) => { setRequested({ job, nonce: Date.now() }); setView("aggregate"); }}
           onOpenRow={(f, i, r) => { setBackTo("auto"); openSource(f, i, r); }} />
       </div>
@@ -192,7 +198,7 @@ export default function BatchView({ id }: { id: string }) {
             <p className="flex items-center gap-3 rounded-md bg-sky-50 px-2 py-1 text-xs text-sky-900">
               집계에 들어간 원본 행: {target.row}행
               <button type="button" className="font-semibold text-sky-700 hover:underline" onClick={() => setView(backTo)}>
-                ← {backTo === "auto" ? "자동 집계" : "집계"}로 돌아가기
+                ← {backTo === "auto" ? "조건 집계" : "집계"}로 돌아가기
               </button>
             </p>
           )}

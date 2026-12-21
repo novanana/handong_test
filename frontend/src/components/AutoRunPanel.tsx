@@ -21,16 +21,19 @@ const PRESETS: { kind: OutputSheet["kind"]; text: string; hint: string }[] = [
 /** Excel sheet names: at most 31 characters, none of []:*?/\ */
 const sheetTitle = (name: string) => name.replace(/[[\]:*?/\\]/g, " ").trim().slice(0, 31) || "결과";
 
-/** 자동 집계: saved jobs marked auto_run are run on this upload as soon as the page opens, and new ones are made here
- * from one condition (which sheet, which rows, how). They are ordinary saved jobs, so the 집계 screen edits them. */
-export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
+/** 조건 집계: the 집계 조건 chosen on upload (or, for a batch opened later, those marked auto_run) are run on this upload
+ * as soon as the page opens; others can be added for this upload, and new ones are made here from one condition (which
+ * sheet, which rows, how). They are ordinary saved jobs, so the 집계 screen edits them. */
+export default function AutoRunPanel({ batchId, selected, onOpenJob, onOpenRow }: {
   batchId: string;
+  selected: string[] | null; // job ids chosen on upload; null = the ones marked auto_run
   onOpenJob: (job: Job) => void;
   onOpenRow?: OpenRow;
 }) {
   const [schema, setSchema] = useState<Schema | null>(null);
   const [jobs, setJobs] = useState<SavedJob[] | null>(null);
   const [outcomes, setOutcomes] = useState<Record<string, Outcome>>({});
+  const [active, setActive] = useState<string[]>([]); // job ids run on this upload, in the order shown
   const [creating, setCreating] = useState(false);
   const [name, setName] = useState("");
   const [draft, setDraft] = useState<OutputSheet | null>(null);
@@ -50,7 +53,7 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
   };
 
   const runAll = useCallback(async (list: SavedJob[]) => {
-    for (const j of list.filter((x) => x.spec.auto_run)) {
+    for (const j of list) {
       setOutcomes((o) => ({ ...o, [j.name]: { result: null, error: null } }));
       try {
         const result = await runJob(batchId, j.spec);
@@ -65,10 +68,27 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
     getSchema(batchId).then(setSchema).catch((e) => setError(e.message));
     listJobs().then((list) => {
       setJobs(list);
-      if (!list.some((j) => j.spec.auto_run)) setCreating(true);
-      runAll(list);
+      const chosen = selected ? list.filter((j) => selected.includes(j.id)) : list.filter((j) => j.spec.auto_run);
+      setActive(chosen.map((j) => j.id));
+      if (!list.length) setCreating(true);
+      runAll(chosen);
     }).catch((e) => setError(e.message));
+    // selected is read once, when the page opens
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [batchId, runAll]);
+
+  // keep the choice in the address, so a reload runs the same conditions
+  useEffect(() => {
+    if (!jobs) return;
+    const url = new URL(window.location.href);
+    url.searchParams.set("run", active.join(","));
+    window.history.replaceState(window.history.state, "", url.toString());
+  }, [active, jobs]);
+
+  const addToUpload = (j: SavedJob) => {
+    setActive((a) => (a.includes(j.id) ? a : [...a, j.id]));
+    if (!outcomes[j.name]?.result) runAll([j]);
+  };
 
   const startDraft = (kind: OutputSheet["kind"]) => {
     if (!schema) return;
@@ -84,9 +104,10 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
     if (jobs?.some((j) => j.name === clean) && !window.confirm(`'${clean}' 작업이 이미 있어요. 이 조건으로 바꿀까요?`)) return;
     const title = /^시트\d+$/.test(draft.title) ? sheetTitle(clean) : draft.title;
     const spec: Job = { name: clean, auto_run: true, sheets: [{ ...draft, title }] };
-    await saveJob(clean, spec);
+    const saved = await saveJob(clean, spec);
     const list = await listJobs();
     setJobs(list);
+    setActive((a) => (a.includes(saved.id) ? a : [...a, saved.id]));
     setCreating(false);
     setDraft(null);
     setName("");
@@ -94,26 +115,17 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
     setOutcomes((o) => ({ ...o, [clean]: { result, error: null } }));
   });
 
-  const toggle = (j: SavedJob, on: boolean) => act("저장", async () => {
-    const spec = { ...j.spec, auto_run: on };
-    await saveJob(j.name, spec);
-    const list = await listJobs();
-    setJobs(list);
-    if (on) {
-      const result = await runJob(batchId, spec).catch(() => null);
-      setOutcomes((o) => ({ ...o, [j.name]: { result, error: result ? null : "실행하지 못했어요. 집계 화면에서 열어 확인하세요." } }));
-    }
-  });
-
   if (!jobs || !schema) return <p className="p-2 text-xs text-slate-500">{error ?? "저장한 조건을 불러오는 중…"}</p>;
-  const auto = jobs.filter((j) => j.spec.auto_run);
-  const others = jobs.filter((j) => !j.spec.auto_run);
+  const auto = active.map((id) => jobs.find((j) => j.id === id)).filter((j): j is SavedJob => !!j);
+  const others = jobs.filter((j) => !active.includes(j.id));
 
   return (
     <div className="min-h-0 flex-1 space-y-3 overflow-auto text-xs text-slate-700">
       <div className="flex flex-wrap items-center gap-2">
         <p className="text-slate-600">
-          미리 저장한 조건을 이 자료에 바로 실행한 결과예요. 자료를 올릴 때마다 자동으로 실행돼요.
+          {auto.length
+            ? "업로드할 때 고른 집계 조건을 이 자료에 실행한 결과예요."
+            : "이 자료에 실행한 집계 조건이 없어요. 아래에서 저장한 조건을 실행하거나 새로 만드세요."}
         </p>
         <span className="flex-1" />
         {!creating && (
@@ -189,7 +201,8 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
                 onClick={() => act("보고서", () => downloadReport(batchId, j.spec, { templateId: null, compare: "auto" }))}
                 className="rounded border border-slate-300 px-2 py-1 hover:bg-slate-50 disabled:opacity-50">Word 보고서</button>
               <button type="button" onClick={() => onOpenJob(j.spec)} className="text-sky-700 hover:underline">집계 화면에서 열기</button>
-              <button type="button" onClick={() => toggle(j, false)} className="text-slate-400 hover:text-rose-600">자동 실행 끄기</button>
+              <button type="button" onClick={() => setActive((a) => a.filter((x) => x !== j.id))}
+                className="text-slate-400 hover:text-rose-600" title="이 자료의 결과에서만 빠지고, 조건은 그대로 남아요">이 자료에서 빼기</button>
             </div>
             {out?.error && (
               <p className="rounded bg-rose-50 p-2 text-rose-700">
@@ -202,15 +215,15 @@ export default function AutoRunPanel({ batchId, onOpenJob, onOpenRow }: {
       })}
 
       {others.length > 0 && (
-        <details className="rounded-lg border border-slate-200 bg-white p-3">
-          <summary className="cursor-pointer text-slate-600">자동 실행하지 않는 저장한 작업 {others.length}개</summary>
+        <details className="rounded-lg border border-slate-200 bg-white p-3" open={!auto.length}>
+          <summary className="cursor-pointer text-slate-600">이 자료에 실행하지 않은 저장한 조건 {others.length}개</summary>
           <ul className="mt-2 space-y-1">
             {others.map((j) => (
               <li key={j.id} className="flex items-center gap-2">
                 <span>{j.name}</span>
                 <span className="text-slate-400">시트 {j.spec.sheets.length}개</span>
-                <button type="button" disabled={!!busy} onClick={() => toggle(j, true)}
-                  className="text-sky-700 hover:underline">자동 실행 켜기</button>
+                <button type="button" disabled={!!busy} onClick={() => addToUpload(j)}
+                  className="text-sky-700 hover:underline">이 자료에 실행</button>
               </li>
             ))}
           </ul>

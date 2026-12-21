@@ -405,9 +405,9 @@ export default function JobBuilder({ batchId, onOpenRow, requested }: {
             onClick={() => act("저장", async () => { await saveJob(job.name, job); setSaved(await listJobs()); })}>
             작업 저장
           </button>
-          <label className="flex items-center gap-1 text-slate-600" title="저장하면, 자료를 올릴 때마다 자동 집계 탭에서 바로 실행돼요">
+          <label className="flex items-center gap-1 text-slate-600" title="저장하면, 자료를 올릴 때 이 작업이 미리 선택돼 있어요">
             <input type="checkbox" checked={!!job.auto_run} onChange={(e) => setJob({ ...job, auto_run: e.target.checked })} />
-            업로드할 때 자동 실행
+            업로드할 때 기본 선택
           </label>
           {current && (
             <>
