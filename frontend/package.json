@@ -3,10 +3,14 @@
   "version": "0.1.0",
   "private": true,
   "scripts": {
+    "prepare:py": "node scripts/prepare-python.mjs",
+    "predev": "npm run prepare:py",
     "dev": "next dev",
+    "prebuild": "npm run prepare:py",
     "build": "next build",
     "start": "next start",
-    "lint": "next lint"
+    "lint": "next lint",
+    "smoke:py": "node scripts/pyodide-smoke.mjs"
   },
   "dependencies": {
     "next": "^15.5.29",
@@ -21,6 +25,7 @@
     "eslint": "^9",
     "eslint-config-next": "^15.5.29",
     "postcss": "^8",
+    "pyodide": "314.0.8",
     "tailwindcss": "^3.4.1",
     "typescript": "^5"
   }

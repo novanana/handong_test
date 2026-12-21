@@ -55,7 +55,7 @@ export default function UploadPanel() {
     setError(null);
     try {
       const batch = await uploadFiles(picked);
-      router.push(`/batches/${batch.id}`);
+      router.push(`/batch?id=${batch.id}`);
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
       setBusy(false);

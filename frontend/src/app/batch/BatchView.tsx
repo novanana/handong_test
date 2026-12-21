@@ -1,7 +1,6 @@
 "use client";
 
 import Link from "next/link";
-import { useParams } from "next/navigation";
 import { useCallback, useEffect, useMemo, useState } from "react";
 import JobBuilder from "@/components/JobBuilder";
 import SheetView, { Legend } from "@/components/SheetView";
@@ -30,8 +29,7 @@ function DistrictEditor({ file, onSaved }: { file: FileItem; onSaved: (f: FileIt
   );
 }
 
-export default function BatchPage() {
-  const { id } = useParams<{ id: string }>();
+export default function BatchView({ id }: { id: string }) {
   const [batch, setBatch] = useState<Batch | null>(null);
   const [error, setError] = useState<string | null>(null);
   const [fileId, setFileId] = useState<string | null>(null);

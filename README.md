@@ -2,7 +2,21 @@
 
 조사 엑셀(CCTV·맨홀·연막 등)을 올리면 시트마다 머리글·데이터·합계 행을 찾아 보여주고, 이후 단계에서 조건별 집계와 엑셀 내보내기를 합니다. 요구사항은 PRD(Claude Docs) 참고.
 
-현재 단계: **4단계 · 근거 추적·이력·차트** 준비 중 (1단계 엑셀 읽기, 2단계 집계·내보내기, 3단계 작업 재사용·열 매핑·검산 완료)
+현재 단계: **4단계 · 근거 추적·이력·차트** 준비 중 (1단계 엑셀 읽기, 2단계 집계·내보내기, 3단계 작업 재사용·열 매핑·검산 완료, 웹 버전 전환 완료)
+
+**웹 버전**: https://novanana.github.io/handong_test/ — 서버 없이 브라우저 안에서 Python(Pyodide)이 돌아가요. 올린 엑셀은 어디로도 전송되지 않아요.
+
+## 웹 버전 (GitHub Pages)
+
+서버 코드의 엑셀 파서·집계 엔진·엑셀 내보내기를 고치지 않고 브라우저에서 그대로 실행합니다.
+
+- `backend/app/browser.py`: 서버(`main.py`)와 같은 API 경로를 메모리 안에서 처리합니다. 화면은 전송 방식만 바꿔 같은 요청을 보냅니다. 업로드·시트 보기·스키마 로직은 `service.py`를 서버와 함께 씁니다.
+- `frontend/src/lib/py.worker.ts`: Web Worker 안에서 Pyodide를 띄우고 `browser.py`를 부릅니다. 작업·별칭 사전과 최근 올린 자료 5개는 IndexedDB(이 브라우저)에 저장합니다. 다른 PC에서는 작업 JSON 내보내기·가져오기로 옮깁니다.
+- `frontend/scripts/prepare-python.mjs`: Pyodide 실행 파일, 필요한 패키지(pydantic, xlrd, openpyxl), 백엔드 Python 소스, 워커를 `public/pyodide/`에 모읍니다(약 16MB). 사이트는 다른 주소에서 아무것도 불러오지 않습니다. `npm run dev`·`npm run build` 전에 자동으로 실행됩니다.
+- 처음 열 때 Python 준비에 몇 초, 무안 9개 파일 분석에 20초쯤 걸립니다(PC에서 서버로 돌릴 때보다 약 1.7배 느림). 화면 아래 막대에 진행 상황이 나옵니다.
+- AI 채팅은 웹 버전에 없습니다.
+- 배포: `main`에 푸시하면 `.github/workflows/pages.yml`이 백엔드 테스트 → 정적 빌드 → Pages 배포를 합니다.
+- 확인: `npm run smoke:py`(frontend)가 Node의 Pyodide로 무안 파일을 처리해 PRD 기준값을 확인합니다. `backend/tests/test_browser.py`는 같은 모듈을 CPython으로 확인합니다.
 
 ## 작업 재사용·열 매핑·검산 (3단계)
 
@@ -51,7 +65,7 @@ export ANTHROPIC_API_KEY=sk-ant-...
 | 폴더 | 내용 |
 | --- | --- |
 | `backend/` | FastAPI + SQLite. 업로드, 엑셀 파서(`app/parser/excel.py`), 분구·조사 종류 판별(`app/classify.py`, 별칭 사전 `app/data/aliases.json`), 집계 엔진·엑셀 내보내기(`app/engine/`) |
-| `frontend/` | Next.js 15 + Tailwind. 업로드 화면, 시트 인식 결과 화면 |
+| `frontend/` | Next.js 15 + Tailwind. 업로드·시트 보기·집계 화면. `NEXT_PUBLIC_API_BASE`가 있으면 FastAPI 서버를, 없으면 브라우저 안 Python(Pyodide)을 씁니다 |
 | `CCTV조사/` `맨홀조사/` `연막조사/` | 무안 사례 원본. 백엔드 테스트가 이 파일로 인식 결과를 검증 |
 
 ## 실행 (Windows, 내 PC)
@@ -67,7 +81,10 @@ python -m venv .venv
 # 프론트엔드 (다른 터미널)
 cd frontend
 npm install
-npm run dev        # http://localhost:3000
+# 서버를 쓰려면 NEXT_PUBLIC_API_BASE를 지정 (PowerShell: $env:NEXT_PUBLIC_API_BASE="http://localhost:8000")
+NEXT_PUBLIC_API_BASE=http://localhost:8000 npm run dev   # http://localhost:3000
+# 지정하지 않으면 웹 버전과 같이 브라우저 안 Python으로 동작 (백엔드 서버 불필요)
+npm run dev
 ```
 
 Docker가 있으면 `docker compose up --build`로 둘 다 띄울 수 있습니다.

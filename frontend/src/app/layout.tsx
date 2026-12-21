@@ -1,5 +1,6 @@
 import type { Metadata } from "next";
 import "./globals.css";
+import RuntimeStatus from "@/components/RuntimeStatus";
 
 export const metadata: Metadata = {
   title: "업무자료 자동 집계",
@@ -9,7 +10,10 @@ export const metadata: Metadata = {
 export default function RootLayout({ children }: Readonly<{ children: React.ReactNode }>) {
   return (
     <html lang="ko">
-      <body className="antialiased">{children}</body>
+      <body className="antialiased">
+        {children}
+        <RuntimeStatus />
+      </body>
     </html>
   );
 }

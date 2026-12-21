@@ -1,4 +1,9 @@
-export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "http://localhost:8000";
+import { workerDownload, workerRequest, workerUpload } from "./runtime";
+
+// With NEXT_PUBLIC_API_BASE set, the screen talks to the FastAPI server (local use, Docker).
+// Without it, the same API is answered by Python running in the browser (GitHub Pages build).
+export const API_BASE = process.env.NEXT_PUBLIC_API_BASE ?? "";
+export const IN_BROWSER = !API_BASE;
 
 export type SheetSummary = {
   index: number;
@@ -64,6 +69,7 @@ export type SheetDetail = {
 };
 
 async function request<T>(path: string, init?: RequestInit): Promise<T> {
+  if (IN_BROWSER) return workerRequest<T>(init?.method ?? "GET", path, (init?.body as string | undefined) ?? null);
   const res = await fetch(`${API_BASE}${path}`, init);
   if (!res.ok) {
     let message = `${res.status} ${res.statusText}`;
@@ -79,6 +85,7 @@ async function request<T>(path: string, init?: RequestInit): Promise<T> {
 }
 
 export function uploadFiles(files: { file: File; path: string }[]): Promise<Batch> {
+  if (IN_BROWSER) return workerUpload<Batch>(files);
   const form = new FormData();
   for (const { file, path } of files) {
     form.append("files", file, file.name);
@@ -177,18 +184,32 @@ const jsonInit = (method: string, body: unknown): RequestInit => ({
 
 export const runJob = (batchId: string, job: Job) => request<JobResult>(`/api/batches/${batchId}/run`, jsonInit("POST", job));
 
-export async function exportJob(batchId: string, job: Job): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/batches/${batchId}/export`, jsonInit("POST", job));
+function saveBlob(blob: Blob, filename: string) {
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = filename;
+  a.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+}
+
+async function download(path: string, init: RequestInit, type: string): Promise<Blob> {
+  if (IN_BROWSER) {
+    const bytes = await workerDownload(init.method ?? "GET", path, (init.body as string | undefined) ?? null);
+    return new Blob([bytes as BlobPart], { type });
+  }
+  const res = await fetch(`${API_BASE}${path}`, init);
   if (!res.ok) {
     const body = await res.json().catch(() => null);
     throw new Error(body?.detail ?? `${res.status} ${res.statusText}`);
   }
-  const url = URL.createObjectURL(await res.blob());
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${job.name || "집계"}.xlsx`;
-  a.click();
-  URL.revokeObjectURL(url);
+  return res.blob();
+}
+
+const XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet";
+
+export async function exportJob(batchId: string, job: Job): Promise<void> {
+  saveBlob(await download(`/api/batches/${batchId}/export`, jsonInit("POST", job), XLSX), `${job.name || "집계"}.xlsx`);
 }
 
 export const listJobs = () => request<SavedJob[]>("/api/jobs");
@@ -278,12 +299,5 @@ export const renameJob = (id: string, name: string) => request<SavedJob>(`/api/j
 export const duplicateJob = (id: string) => request<SavedJob>(`/api/jobs/${id}/duplicate`, { method: "POST" });
 
 export async function downloadJob(job: SavedJob): Promise<void> {
-  const res = await fetch(`${API_BASE}/api/jobs/${job.id}/download`);
-  if (!res.ok) throw new Error(`${res.status} ${res.statusText}`);
-  const url = URL.createObjectURL(await res.blob());
-  const a = document.createElement("a");
-  a.href = url;
-  a.download = `${job.name}.json`;
-  a.click();
-  URL.revokeObjectURL(url);
+  saveBlob(await download(`/api/jobs/${job.id}/download`, { method: "GET" }, "application/json"), `${job.name}.json`);
 }
