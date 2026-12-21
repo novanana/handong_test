@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import re
 from pathlib import Path
+from urllib.parse import parse_qs
 from typing import Any, Callable
 
 from pydantic import ValidationError
@@ -20,6 +21,7 @@ from .classify import load_aliases
 from .engine import Job, SourceFile, SpecError, run_job
 from .engine.aliases import AliasBook
 from .engine.check import check_job
+from .engine.drill import drill
 from .engine.export import export_job
 
 ALIAS_KINDS = ("sheet", "column", "value")
@@ -44,6 +46,8 @@ class BrowserApp:
         self.grids: dict[str, list] = {}
         self.jobs: dict[str, dict[str, Any]] = {}
         self.aliases: dict[str, dict[str, Any]] = {}
+        self.runs: dict[str, dict[str, Any]] = {}
+        self.query: dict[str, str] = {}
         self.routes: list[tuple[str, re.Pattern, Callable]] = [
             ("GET", re.compile(r"/api/health"), lambda b: {"status": "ok"}),
             ("GET", re.compile(r"/api/batches"), lambda b: self.list_batches()),
@@ -61,6 +65,10 @@ class BrowserApp:
             ("PATCH", re.compile(r"/api/jobs/(\w+)"), self.rename_job),
             ("POST", re.compile(r"/api/jobs/(\w+)/duplicate"), self.duplicate_job),
             ("GET", re.compile(r"/api/jobs/(\w+)/download"), self.download_job),
+            ("POST", re.compile(r"/api/batches/(\w+)/drill"), self.drill),
+            ("POST", re.compile(r"/api/batches/(\w+)/compare"), self.compare),
+            ("GET", re.compile(r"/api/runs"), lambda b: self.list_runs()),
+            ("DELETE", re.compile(r"/api/runs/(\w+)"), self.delete_run),
             ("GET", re.compile(r"/api/aliases"), lambda b: self.list_aliases()),
             ("POST", re.compile(r"/api/aliases"), self.add_alias),
             ("DELETE", re.compile(r"/api/aliases/(\w+)"), self.delete_alias),
@@ -73,7 +81,8 @@ class BrowserApp:
 
     def request(self, method: str, path: str, body: Any = None) -> Any:
         """Returns a JSON-able value, or bytes for downloads. Raises ApiError like the server's error replies."""
-        path = path.split("?", 1)[0]
+        path, _, query = path.partition("?")
+        self.query = {k: v[-1] for k, v in parse_qs(query).items()}
         if isinstance(body, str):
             body = json.loads(body) if body else None
         allowed = False
@@ -107,13 +116,14 @@ class BrowserApp:
     # ------------------------------------------------------------ persistence (the worker keeps these in IndexedDB)
 
     def dump_state(self) -> str:
-        return json.dumps({"jobs": list(self.jobs.values()), "aliases": list(self.aliases.values())},
-                          ensure_ascii=False)
+        return json.dumps({"jobs": list(self.jobs.values()), "aliases": list(self.aliases.values()),
+                           "runs": list(self.runs.values())}, ensure_ascii=False, default=str)
 
     def load_state(self, text: str) -> None:
         state = json.loads(text) if text else {}
         self.jobs = {j["id"]: j for j in state.get("jobs", [])}
         self.aliases = {a["id"]: a for a in state.get("aliases", [])}
+        self.runs = {r["id"]: r for r in state.get("runs", [])}
 
     def dump_batch(self, batch_id: str) -> str:
         batch = self.batches[batch_id]
@@ -210,7 +220,8 @@ class BrowserApp:
         if file_id not in self.parsed:
             raise ApiError(404, "분석 결과가 없는 파일이에요")
         try:
-            return service.sheet_view(file_id, self.parsed[file_id], self.grids[file_id], int(sheet_index))
+            max_rows = int(self.query.get("max_rows", 300))
+            return service.sheet_view(file_id, self.parsed[file_id], self.grids[file_id], int(sheet_index), max_rows)
         except service.NotFound as exc:
             raise ApiError(404, str(exc)) from exc
 
@@ -244,8 +255,44 @@ class BrowserApp:
         return {"issues": issues, "blocking": any(i["level"] == "error" for i in issues)}
 
     def export(self, body: Any, batch_id: str) -> bytes:
+        """Downloading saves the run (실행 이력); a second download of the same job and upload replaces it."""
         job = self._job(body)
-        return export_job(job, self._run(batch_id, job))
+        result = self._run(batch_id, job)
+        data = export_job(job, result)
+        for old in [r["id"] for r in self.runs.values() if r["job_name"] == job.name and r["batch_id"] == batch_id]:
+            del self.runs[old]
+        run = service.make_run(job.name, self.batches[batch_id], result)
+        self.runs[run["id"]] = run
+        return data
+
+    # ------------------------------------------------------------ 근거 추적·실행 이력
+
+    def drill(self, body: Any, batch_id: str) -> dict[str, Any]:
+        body = body or {}
+        try:
+            return drill(self._job(body.get("job")), self._source_files(batch_id), int(body.get("sheet_index", 0)),
+                         int(body.get("measure_index", 0)), body.get("scope") or "row", body.get("district"),
+                         body.get("groups"), self._book())
+        except SpecError as exc:
+            raise ApiError(422, str(exc)) from exc
+
+    def list_runs(self) -> list[dict[str, Any]]:
+        job = self.query.get("job")
+        runs = [r for r in self.runs.values() if job is None or r["job_name"] == job]
+        return [service.run_meta(r) for r in sorted(runs, key=lambda r: r["ran_at"], reverse=True)]
+
+    def delete_run(self, body: Any, run_id: str) -> dict[str, str]:
+        self.runs.pop(run_id, None)
+        return {"status": "deleted"}
+
+    def compare(self, body: Any, batch_id: str) -> dict[str, Any]:
+        body = body or {}
+        job = self._job(body.get("job"))
+        try:
+            base = service.pick_base(list(self.runs.values()), job.name, batch_id, body.get("run_id"))
+        except service.NotFound as exc:
+            raise ApiError(404, str(exc)) from exc
+        return service.comparison(self._run(batch_id, job), base)
 
     # ------------------------------------------------------------ 작업
 

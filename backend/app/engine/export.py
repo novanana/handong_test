@@ -6,6 +6,7 @@ import re
 from typing import Any
 
 from openpyxl import Workbook
+from openpyxl.chart import BarChart, LineChart, Reference
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
@@ -99,6 +100,42 @@ def _aggregate(ws, sheet: OutputSheet, res: dict[str, Any]) -> None:
     _style_row(ws, r, len(labels), TOTAL, bold=True)
     _widths(ws, labels)
     ws.freeze_panes = ws.cell(5, first_measure)
+    if res.get("chart") and res["rows"]:
+        _chart(ws, res, first_col=len(labels) + 2)
+
+
+def _row_name(row: dict[str, Any]) -> str:
+    return " ".join(str(v) for v in [row["district"] or "(분구 없음)", *row["groups"]] if v not in (None, ""))
+
+
+def _chart(ws, res: dict[str, Any], first_col: int) -> None:
+    """A small data block right of the table (values, not formulas, so every viewer draws it) and its chart."""
+    series = res["chart"]["measures"]
+    labels = ["항목", *[res["measure_labels"][i] for i in series]]
+    for j, label in enumerate(labels):
+        cell = ws.cell(4, first_col + j, label)
+        cell.font, cell.fill, cell.border = Font(bold=True), HEAD, BORDER
+    for i, row in enumerate(res["rows"], start=5):
+        ws.cell(i, first_col, _row_name(row)).border = BORDER
+        for j, m in enumerate(series, start=1):
+            ws.cell(i, first_col + j, row["values"][m]).border = BORDER
+    last = 4 + len(res["rows"])
+    ws.cell(3, first_col, "차트 데이터").font = Font(color="595959")
+    ws.column_dimensions[get_column_letter(first_col)].width = max(10, max(len(_row_name(r)) for r in res["rows"]) * 1.6)
+
+    chart = BarChart() if res["chart"]["type"] == "bar" else LineChart()
+    if isinstance(chart, BarChart):
+        chart.type, chart.grouping = "col", "clustered"
+    chart.title = res["title"]
+    chart.height, chart.width = 9, max(16, 1.6 * len(res["rows"]) * max(1, len(series)) ** 0.5)
+    data = Reference(ws, min_col=first_col + 1, max_col=first_col + len(series), min_row=4, max_row=last)
+    cats = Reference(ws, min_col=first_col, min_row=5, max_row=last)
+    chart.add_data(data, titles_from_data=True)
+    chart.set_categories(cats)
+    chart.legend.position = "b"
+    if len(series) == 1:
+        chart.legend = None
+    ws.add_chart(chart, ws.cell(last + 3, first_col).coordinate)
 
 
 def _rows(ws, sheet: OutputSheet, res: dict[str, Any]) -> None:

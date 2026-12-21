@@ -37,6 +37,8 @@ export default function BatchView({ id }: { id: string }) {
   const [sheet, setSheet] = useState<SheetDetail | null>(null);
   const [loadingSheet, setLoadingSheet] = useState(false);
   const [view, setView] = useState<"sheets" | "aggregate">("sheets");
+  // 근거 추적: a source row opened from the 집계 screen, highlighted in the sheet view
+  const [target, setTarget] = useState<{ fileId: string; sheetIndex: number; row: number } | null>(null);
 
   useEffect(() => {
     getBatch(id)
@@ -55,6 +57,7 @@ export default function BatchView({ id }: { id: string }) {
     // jump to the sheet with a total row if there is one: that is usually the sheet people want
     const preferred = f.sheets.find((s) => s.total_row_count > 0 && s.state === "visible") ?? f.sheets[0];
     setSheetIndex(preferred?.index ?? 0);
+    setTarget(null);
   }, []);
 
   useEffect(() => {
@@ -64,11 +67,19 @@ export default function BatchView({ id }: { id: string }) {
   useEffect(() => {
     if (!fileId) return;
     setLoadingSheet(true);
-    getSheet(fileId, sheetIndex)
+    const wanted = target && target.fileId === fileId && target.sheetIndex === sheetIndex ? target.row : 0;
+    getSheet(fileId, sheetIndex, Math.max(300, wanted + 30))
       .then(setSheet)
       .catch((e) => setError(e.message))
       .finally(() => setLoadingSheet(false));
-  }, [fileId, sheetIndex]);
+  }, [fileId, sheetIndex, target]);
+
+  const openSource = useCallback((fid: string, index: number, row: number) => {
+    setTarget({ fileId: fid, sheetIndex: index, row });
+    setFileId(fid);
+    setSheetIndex(index);
+    setView("sheets");
+  }, []);
 
   const groups = useMemo(() => {
     const parsed = (batch?.files ?? []).filter((f) => f.status === "parsed");
@@ -106,7 +117,10 @@ export default function BatchView({ id }: { id: string }) {
         </div>
       </header>
 
-      {view === "aggregate" && <JobBuilder batchId={batch.id} />}
+      {/* kept mounted while the sheet view is open, so a source row can be checked without losing the result */}
+      <div className={view === "aggregate" ? "flex min-h-0 flex-1" : "hidden"}>
+        <JobBuilder batchId={batch.id} onOpenRow={openSource} />
+      </div>
 
       <div className={`min-h-0 flex-1 gap-4 ${view === "sheets" ? "flex" : "hidden"}`}>
         <nav className="w-72 shrink-0 space-y-4 overflow-auto">
@@ -163,8 +177,19 @@ export default function BatchView({ id }: { id: string }) {
               ))}
             </div>
           )}
+          {target && target.fileId === fileId && target.sheetIndex === sheetIndex && (
+            <p className="flex items-center gap-3 rounded-md bg-sky-50 px-2 py-1 text-xs text-sky-900">
+              집계에 들어간 원본 행: {target.row}행
+              <button type="button" className="font-semibold text-sky-700 hover:underline" onClick={() => setView("aggregate")}>
+                ← 집계로 돌아가기
+              </button>
+            </p>
+          )}
           {loadingSheet && <p className="text-xs text-slate-500">시트를 불러오는 중…</p>}
-          {sheet && !loadingSheet && <SheetView sheet={sheet} />}
+          {sheet && !loadingSheet && (
+            <SheetView sheet={sheet}
+              highlightRow={target && target.fileId === fileId && target.sheetIndex === sheetIndex ? target.row : undefined} />
+          )}
         </section>
       </div>
     </main>

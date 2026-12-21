@@ -1,6 +1,6 @@
 "use client";
 
-import { useMemo } from "react";
+import { useEffect, useMemo, useRef } from "react";
 import { Cell, RowKind, SheetDetail, TableInfo } from "@/lib/api";
 
 const KIND_STYLE: Record<RowKind, { row: string; label: string; chip: string }> = {
@@ -79,8 +79,12 @@ function TableCard({ table }: { table: TableInfo }) {
   );
 }
 
-export default function SheetView({ sheet }: { sheet: SheetDetail }) {
+export default function SheetView({ sheet, highlightRow }: { sheet: SheetDetail; highlightRow?: number }) {
   const width = useMemo(() => Math.max(1, ...sheet.grid.map((r) => r.length)), [sheet]);
+  const highlighted = useRef<HTMLTableRowElement>(null);
+  useEffect(() => {
+    highlighted.current?.scrollIntoView({ block: "center" });
+  }, [sheet, highlightRow]);
 
   // merged ranges: the anchor cell spans, covered cells are skipped
   const { spans, covered } = useMemo(() => {
@@ -116,7 +120,8 @@ export default function SheetView({ sheet }: { sheet: SheetDetail }) {
               const info = sheet.row_kinds[String(r)];
               const style = info ? KIND_STYLE[info.kind] : null;
               return (
-                <tr key={r} className={style?.row ?? "text-slate-300"} title={info?.reason}>
+                <tr key={r} ref={r === highlightRow ? highlighted : undefined} title={info?.reason}
+                  className={`${style?.row ?? "text-slate-300"} ${r === highlightRow ? "outline outline-2 -outline-offset-2 outline-sky-500" : ""}`}>
                   <td className="sticky left-0 z-[5] whitespace-nowrap border border-slate-200 bg-inherit px-1 text-slate-500">
                     <span className="inline-block w-7 text-right">{r}</span>{" "}
                     {style && <span className={`rounded px-1 text-[10px] ${style.chip}`}>{style.label}</span>}

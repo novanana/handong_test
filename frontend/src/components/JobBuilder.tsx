@@ -4,10 +4,12 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import AliasList from "@/components/AliasList";
 import ChatPanel from "@/components/ChatPanel";
 import MappingPanel, { issueKey } from "@/components/MappingPanel";
+import DrillPanel from "@/components/DrillPanel";
 import ResultPreview, { StatusBadge } from "@/components/ResultPreview";
 import {
-  CheckIssue, FilterOp, Job, JobResult, OutputSheet, SavedJob, Schema, SchemaColumn, SchemaTable,
-  checkJob, deleteJob, downloadJob, duplicateJob, exportJob, getSchema, listJobs, renameJob, runJob, saveJob,
+  CheckIssue, Comparison, DrillResult, DrillTarget, FilterOp, Job, JobResult, OutputSheet, RunMeta, SavedJob, Schema,
+  SchemaColumn, SchemaTable, checkJob, compareJob, deleteJob, deleteRun, downloadJob, drillJob, duplicateJob, exportJob,
+  getSchema, listJobs, listRuns, renameJob, runJob, saveJob,
 } from "@/lib/api";
 
 const KIND_LABEL: Record<OutputSheet["kind"], string> = {
@@ -65,7 +67,17 @@ function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
   const columns = table?.columns ?? [];
   const colByLabel = (ref: string): SchemaColumn | undefined =>
     columns.find((c) => c.label === ref) ?? columns.find((c) => c.name === ref);
-  const set = (patch: Partial<OutputSheet>) => onChange({ ...sheet, ...patch });
+  const set = (patch: Partial<OutputSheet>) => {
+    if (patch.measures && sheet.chart) {
+      const next = patch.measures;
+      const same = next.length === sheet.measures.length;
+      const moved = sheet.chart.measures
+        .map((i) => { const j = next.indexOf(sheet.measures[i]); return j >= 0 ? j : same ? i : -1; })
+        .filter((j) => j >= 0 && j < next.length);
+      patch = { ...patch, chart: { ...sheet.chart, measures: moved } };
+    }
+    onChange({ ...sheet, ...patch });
+  };
   const numeric = columns.filter((c) => c.kind === "number" || c.kind === "mixed");
   const colOptions = columns.map((c) => ({ value: c.label, text: c.name === c.label ? c.name : `${c.name}` }));
 
@@ -189,6 +201,30 @@ function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
               )}
             </div>
           </div>
+          <div className="flex gap-2">
+            <span className="w-16 shrink-0 pt-1 text-slate-500">차트</span>
+            <div className="flex-1 space-y-1">
+              <select className={box} value={sheet.chart?.type ?? ""}
+                onChange={(e) => set({ chart: e.target.value
+                  ? { type: e.target.value as "bar" | "line", measures: sheet.chart?.measures ?? [] } : null })}>
+                <option value="">없음</option>
+                <option value="bar">막대</option>
+                <option value="line">선</option>
+              </select>
+              {sheet.chart && sheet.measures.length > 0 && (
+                <>
+                  <p className="text-slate-400">그릴 합산 열 (고르지 않으면 첫 번째 열). 미리보기와 엑셀에 같이 들어가요. 단위가 다른 열은 따로 그리는 게 좋아요.</p>
+                  <Chips options={sheet.measures.map((m, i) => ({
+                    value: String(i),
+                    text: m.label || (m.agg === "count" ? "행 수" : colByLabel(m.column ?? "")?.name ?? m.column ?? ""),
+                  }))}
+                    selected={sheet.chart.measures.map(String)}
+                    onToggle={(v) => sheet.chart && set({ chart: { ...sheet.chart,
+                      measures: toggle(sheet.chart.measures, Number(v)).sort((a, b) => a - b) } })} />
+                </>
+              )}
+            </div>
+          </div>
         </>
       )}
 
@@ -222,11 +258,19 @@ function withDefaults(raw: unknown): Job {
       group_by: s.group_by ?? [],
       measures: (s.measures ?? []).map((m) => ({ ...m, agg: m.agg ?? "sum" })),
       columns: s.columns ?? [],
+      chart: s.chart ? { type: s.chart.type ?? "bar", measures: s.chart.measures ?? [] } : null,
     })),
   };
 }
 
-export default function JobBuilder({ batchId }: { batchId: string }) {
+function runText(r: RunMeta): string {
+  return `${r.ran_at.replace("T", " ").slice(0, 16)} 내려받음 · 자료 ${r.batch_created_at.replace("T", " ").slice(0, 16)}`;
+}
+
+export default function JobBuilder({ batchId, onOpenRow }: {
+  batchId: string;
+  onOpenRow?: (fileId: string, sheetIndex: number, row: number) => void;
+}) {
   const [schema, setSchema] = useState<Schema | null>(null);
   const [job, setJob] = useState<Job>({ name: "집계", sheets: [] });
   const [result, setResult] = useState<JobResult | null>(null);
@@ -240,6 +284,11 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
   const [dismissed, setDismissed] = useState<Set<string>>(new Set());
   const [aliasVersion, setAliasVersion] = useState(0);
   const importInput = useRef<HTMLInputElement>(null);
+  // stage 4: 직전 회차 비교 and 근거 추적
+  const [comparison, setComparison] = useState<Comparison | null>(null);
+  const [runs, setRuns] = useState<RunMeta[]>([]);
+  const [baseRun, setBaseRun] = useState<string>("auto"); // "auto" | "none" | a run id
+  const [drill, setDrill] = useState<DrillResult | null>(null);
 
   useEffect(() => {
     getSchema(batchId).then((s) => {
@@ -273,11 +322,22 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
     return open.length === 0;
   };
 
+  const refreshRuns = async (target: Job, base = baseRun) => {
+    const all = await listRuns(target.name).catch(() => [] as RunMeta[]);
+    setRuns(all);
+    if (base === "none") { setComparison(null); return; }
+    setComparison(await compareJob(batchId, target, base === "auto" ? null : base).catch(() => null));
+  };
+
   const preview = (target: Job = job, skip: Set<string> = dismissed) =>
     act("미리보기", async () => {
+      setDrill(null);
       if (!(await precheck(target, skip))) { setResult(null); return; }
       setResult(await runJob(batchId, target));
+      await refreshRuns(target);
     });
+
+  const openDrill = (t: DrillTarget) => act("근거 찾기", async () => setDrill(await drillJob(batchId, job, t)));
 
   const download = () =>
     act("내보내기", async () => {
@@ -287,6 +347,7 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
       if (checked.check_status === "error"
         && !window.confirm("검산 오류가 있어요. 결과 화면의 검산 항목을 확인하세요. 그래도 내려받을까요?")) return;
       await exportJob(batchId, job);
+      await refreshRuns(job); // the download saved this result as a run
     });
 
   const current = saved.find((s) => s.name === job.name);
@@ -425,10 +486,37 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
           )}
           {result ? (
             <>
-              <div className="flex items-center gap-2 text-xs text-slate-600">
+              <div className="flex flex-wrap items-center gap-2 text-xs text-slate-600">
                 전체 <StatusBadge status={result.check_status} />
+                <span className="ml-3 text-slate-500">비교</span>
+                <select className={box} value={baseRun}
+                  onChange={(e) => { setBaseRun(e.target.value); act("비교", () => refreshRuns(job, e.target.value)); }}>
+                  <option value="auto">직전 회차 (자동)</option>
+                  <option value="none">비교 안 함</option>
+                  {runs.filter((r) => r.batch_id !== batchId).map((r) => <option key={r.id} value={r.id}>{runText(r)}</option>)}
+                </select>
+                {comparison?.base
+                  ? <span>· {runText(comparison.base)} 결과와 비교 중 (▲ 늘어남 · ▼ 줄어듦 · 신규)</span>
+                  : baseRun !== "none" && <span className="text-slate-500">· 비교할 이전 회차가 없어요. 엑셀을 내려받으면 그 결과가 회차로 저장돼요.</span>}
               </div>
-              <ResultPreview result={result} />
+              {runs.length > 0 && (
+                <details className="text-xs text-slate-600">
+                  <summary className="cursor-pointer">&apos;{job.name}&apos; 실행 이력 {runs.length}회</summary>
+                  <ul className="mt-1 space-y-0.5">
+                    {runs.map((r) => (
+                      <li key={r.id} className="flex items-center gap-2">
+                        <span>{runText(r)}{r.batch_id === batchId && " (지금 자료)"}</span>
+                        {r.check_status && <StatusBadge status={r.check_status} />}
+                        <button type="button" className="text-slate-400 hover:text-rose-600"
+                          onClick={() => window.confirm("이 회차 기록을 지울까요?")
+                            && act("회차 삭제", async () => { await deleteRun(r.id); await refreshRuns(job); })}>지우기</button>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
+              )}
+              {drill && <DrillPanel drill={drill} onClose={() => setDrill(null)} onOpenRow={onOpenRow} />}
+              <ResultPreview result={result} comparison={comparison} onDrill={openDrill} onOpenRow={onOpenRow} />
             </>
           ) : !issues && <p className="text-xs text-slate-500">조건을 고르거나 저장한 작업을 불러온 뒤 미리보기를 누르세요.</p>}
         </div>

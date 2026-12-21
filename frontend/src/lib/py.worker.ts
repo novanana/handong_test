@@ -127,6 +127,7 @@ async function handle(msg: WorkerCall): Promise<WorkerReply> {
       const bytes = app.request(msg.method, msg.path, msg.body ?? null);
       const data: Uint8Array = bytes.toJs();
       bytes.destroy?.();
+      if (/\/export$/.test(msg.path)) await saveState(); // the download saved a run (실행 이력)
       return { type: "bytes", id: msg.id, data };
     } catch (e: any) {
       return { type: "error", id: msg.id, status: 500, detail: pyError(e) };
@@ -137,7 +138,7 @@ async function handle(msg: WorkerCall): Promise<WorkerReply> {
   if (out.status !== 200) return { type: "error", id: msg.id, status: out.status, detail: out.detail };
   const method = msg.method.toUpperCase();
   if (method !== "GET") {
-    if (/^\/api\/(jobs|aliases)/.test(msg.path)) await saveState();
+    if (/^\/api\/(jobs|aliases|runs)/.test(msg.path)) await saveState();
     else if (method === "PATCH") {
       const batchId = batchIdOf(msg.path);
       if (batchId) await saveBatch(batchId);

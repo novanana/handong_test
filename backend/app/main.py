@@ -19,6 +19,7 @@ from .classify import load_aliases
 from .engine import Job, SourceFile, SpecError, run_job
 from .engine.aliases import AliasBook
 from .engine.check import check_job
+from .engine.drill import drill
 from .engine.export import export_job
 
 
@@ -177,13 +178,83 @@ def run_batch_job(batch_id: str, job: Job) -> dict[str, Any]:
 
 @app.post("/api/batches/{batch_id}/export")
 def export_batch_job(batch_id: str, job: Job) -> Response:
-    data = export_job(job, _run(batch_id, job))
+    result = _run(batch_id, job)
+    data = export_job(job, result)
+    _save_run(batch_id, job, result)
     filename = f"{job.name or '집계'}.xlsx"
     return Response(
         data,
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
         headers={"Content-Disposition": f"attachment; filename=\"export.xlsx\"; filename*=UTF-8''{quote(filename)}"},
     )
+
+
+# ---------------------------------------------------------------- stage 4: 근거 추적·실행 이력
+
+
+class DrillIn(BaseModel):
+    job: Job
+    sheet_index: int
+    measure_index: int
+    scope: Literal["row", "district", "total"] = "row"
+    district: str | None = None
+    groups: list[Any] | None = None
+
+
+@app.post("/api/batches/{batch_id}/drill")
+def drill_batch_job(batch_id: str, body: DrillIn) -> dict[str, Any]:
+    """근거 추적: the source rows behind one number of an aggregate sheet."""
+    try:
+        return drill(body.job, _source_files(batch_id), body.sheet_index, body.measure_index, body.scope,
+                     body.district, body.groups, _alias_book())
+    except SpecError as exc:
+        raise HTTPException(422, str(exc)) from exc
+
+
+def _runs(job_name: str | None = None) -> list[dict[str, Any]]:
+    sql, params = "SELECT * FROM runs", ()
+    if job_name is not None:
+        sql, params = sql + " WHERE job_name = ?", (job_name,)
+    rows = db.rows(sql + " ORDER BY ran_at DESC", *params)
+    return [{**r, "sheet_titles": json.loads(r["sheet_titles"]), "result": json.loads(r["result"])} for r in rows]
+
+
+def _save_run(batch_id: str, job: Job, result: dict[str, Any]) -> dict[str, Any]:
+    batch = db.rows("SELECT * FROM batches WHERE id = ?", batch_id)[0]
+    run = service.make_run(job.name, batch, result)
+    db.execute("DELETE FROM runs WHERE job_name = ? AND batch_id = ?", job.name, batch_id)
+    db.execute("INSERT INTO runs (id, job_name, batch_id, batch_created_at, ran_at, check_status, sheet_titles,"
+               " result) VALUES (?, ?, ?, ?, ?, ?, ?, ?)", run["id"], run["job_name"], run["batch_id"],
+               run["batch_created_at"], run["ran_at"], run["check_status"],
+               json.dumps(run["sheet_titles"], ensure_ascii=False),
+               json.dumps(run["result"], ensure_ascii=False, default=str))
+    return run
+
+
+@app.get("/api/runs")
+def list_runs(job: str | None = None) -> list[dict[str, Any]]:
+    return [service.run_meta(r) for r in _runs(job)]
+
+
+@app.delete("/api/runs/{run_id}")
+def delete_run(run_id: str) -> dict[str, str]:
+    db.execute("DELETE FROM runs WHERE id = ?", run_id)
+    return {"status": "deleted"}
+
+
+class CompareIn(BaseModel):
+    job: Job
+    run_id: str | None = None
+
+
+@app.post("/api/batches/{batch_id}/compare")
+def compare_batch_job(batch_id: str, body: CompareIn) -> dict[str, Any]:
+    """전기 대비: this upload's result vs a saved run (default: the newest run of the same job on another upload)."""
+    try:
+        base = service.pick_base(_runs(), body.job.name, batch_id, body.run_id)
+    except service.NotFound as exc:
+        raise HTTPException(404, str(exc)) from exc
+    return service.comparison(_run(batch_id, body.job), base)
 
 
 class JobIn(BaseModel):

@@ -96,8 +96,8 @@ export function uploadFiles(files: { file: File; path: string }[]): Promise<Batc
 
 export const listBatches = () => request<BatchListItem[]>("/api/batches");
 export const getBatch = (id: string) => request<Batch>(`/api/batches/${id}`);
-export const getSheet = (fileId: string, index: number) =>
-  request<SheetDetail>(`/api/files/${fileId}/sheets/${index}`);
+export const getSheet = (fileId: string, index: number, maxRows = 300) =>
+  request<SheetDetail>(`/api/files/${fileId}/sheets/${index}?max_rows=${maxRows}`);
 export const patchFile = (fileId: string, body: { district?: string; category?: string }) =>
   request<FileItem>(`/api/files/${fileId}`, {
     method: "PATCH",
@@ -119,7 +119,10 @@ export type OutputSheet = {
   measures: SpecMeasure[];
   columns: string[];
   skip_empty_columns?: boolean;
+  chart?: SheetChart | null;
 };
+/** aggregate sheets: one bar/point per result row, one series per measure (indexes into measures) */
+export type SheetChart = { type: "bar" | "line"; measures: number[] };
 export type Job = { name: string; sheets: OutputSheet[] };
 
 export type SchemaColumn = {
@@ -159,13 +162,14 @@ export type AggregateResult = {
   warnings: string[];
   checks: ResultCheck[];
   check_status: "ok" | "warn" | "error";
+  chart: SheetChart | null;
 };
 export type RowsResult = {
   title: string;
   kind: "totals" | "list";
   labels: string[];
   numeric: boolean[];
-  rows: { district: string | null; file: string; row: number; values: Cell[] }[];
+  rows: { district: string | null; file: string; file_id: string; sheet_index: number | null; row: number; values: Cell[] }[];
   files: FileReport[];
   warnings: string[];
   checks: ResultCheck[];
@@ -301,3 +305,61 @@ export const duplicateJob = (id: string) => request<SavedJob>(`/api/jobs/${id}/d
 export async function downloadJob(job: SavedJob): Promise<void> {
   saveBlob(await download(`/api/jobs/${job.id}/download`, { method: "GET" }, "application/json"), `${job.name}.json`);
 }
+
+// ---------------------------------------------------------------- stage 4: 근거 추적·실행 이력
+
+export type DrillScope = "row" | "district" | "total";
+export type DrillRow = {
+  file_id: string;
+  file: string;
+  district: string | null;
+  sheet: string;
+  sheet_index: number | null;
+  row: number;
+  groups: Cell[];
+  filters: Cell[];
+  value: Cell;
+  counted: boolean;
+};
+export type DrillResult = {
+  title: string;
+  measure_label: string;
+  column_label: string | null;
+  agg: SpecMeasure["agg"];
+  scope: DrillScope;
+  district: string | null;
+  groups: Cell[] | null;
+  group_labels: string[];
+  filter_labels: string[];
+  result: number;
+  rows: DrillRow[];
+};
+export type DrillTarget = { sheet_index: number; measure_index: number; scope: DrillScope; district?: string | null; groups?: Cell[] | null };
+export const drillJob = (batchId: string, job: Job, target: DrillTarget) =>
+  request<DrillResult>(`/api/batches/${batchId}/drill`, jsonInit("POST", { job, ...target }));
+
+export type RunMeta = {
+  id: string;
+  job_name: string;
+  batch_id: string;
+  batch_created_at: string;
+  ran_at: string;
+  check_status: "ok" | "warn" | "error" | null;
+  sheet_titles: string[];
+};
+export type SheetComparison =
+  | { title: string; comparable: false; reason: string }
+  | {
+      title: string;
+      comparable: true;
+      rows: { status: "same" | "changed" | "new"; deltas: (number | null)[] }[];
+      gone: { district: string | null; groups?: Cell[]; file?: string; values: Cell[]; labels: string[] }[];
+      totals: { current: (number | null)[]; base: (number | null)[]; delta: (number | null)[] };
+      missing_labels: string[];
+    };
+export type Comparison = { base: RunMeta | null; sheets: SheetComparison[] };
+export const listRuns = (jobName?: string) =>
+  request<RunMeta[]>(`/api/runs${jobName ? `?job=${encodeURIComponent(jobName)}` : ""}`);
+export const deleteRun = (id: string) => request<{ status: string }>(`/api/runs/${id}`, { method: "DELETE" });
+export const compareJob = (batchId: string, job: Job, runId?: string | null) =>
+  request<Comparison>(`/api/batches/${batchId}/compare`, jsonInit("POST", { job, run_id: runId ?? null }));

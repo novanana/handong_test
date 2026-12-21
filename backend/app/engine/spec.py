@@ -30,6 +30,12 @@ class Measure(BaseModel):
     label: str | None = None
 
 
+class Chart(BaseModel):
+    """A chart under an aggregate sheet: one bar/point per output row (분구 + 묶음), one series per measure."""
+    type: Literal["bar", "line"] = "bar"
+    measures: list[int] = []  # indexes into OutputSheet.measures; empty = the first measure
+
+
 class OutputSheet(BaseModel):
     title: str
     kind: Literal["aggregate", "totals", "list"]
@@ -39,6 +45,7 @@ class OutputSheet(BaseModel):
     measures: list[Measure] = []  # aggregate
     columns: list[str] = []  # totals/list: columns to show; empty = all
     skip_empty_columns: bool = True  # totals: drop columns that are empty in every total row
+    chart: Chart | None = None  # aggregate: draw a chart in the preview and the exported sheet
 
 
 class Job(BaseModel):

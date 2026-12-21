@@ -46,6 +46,16 @@ CREATE TABLE IF NOT EXISTS aliases (
     created_at TEXT NOT NULL,
     UNIQUE (kind, category, sheet, column_name, canonical, alias)
 );
+CREATE TABLE IF NOT EXISTS runs (
+    id TEXT PRIMARY KEY,
+    job_name TEXT NOT NULL,
+    batch_id TEXT NOT NULL,
+    batch_created_at TEXT NOT NULL,
+    ran_at TEXT NOT NULL,
+    check_status TEXT,
+    sheet_titles TEXT NOT NULL,    -- JSON list
+    result TEXT NOT NULL           -- engine.history.compact(result) JSON
+);
 CREATE TABLE IF NOT EXISTS chats (
     id TEXT PRIMARY KEY,
     batch_id TEXT NOT NULL REFERENCES batches(id),

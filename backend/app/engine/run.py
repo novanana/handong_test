@@ -72,6 +72,12 @@ def find_sheet(f: SourceFile, sheet: str, aliases: list[str] = ()) -> dict[str, 
     return None
 
 
+def sheet_index(f: SourceFile, sheet: str, aliases: list[str] = ()) -> int | None:
+    """Position of the sheet in the file, for links from a result back to the sheet view."""
+    found = find_sheet(f, sheet, aliases)
+    return next((i for i, s in enumerate(f.parsed["sheets"]) if s is found), None)
+
+
 def find_table(f: SourceFile, sheet: str, table: int, aliases: list[str] = ()) -> dict[str, Any] | None:
     s = find_sheet(f, sheet, aliases)
     if s is None or table >= len(s["tables"]):
@@ -317,9 +323,13 @@ def run_aggregate(sheet: OutputSheet, files: list[SourceFile], known: list[str],
     for key in sorted(acc, key=lambda k: (order.index(k[0]), *[_sort_key(v) for v in k[1:]])):
         rows_out.append({"district": key[0], "groups": list(key[1:]),
                          "values": [finish(vals, m) for vals, m in zip(acc[key], sheet.measures)]})
+    chart = None
+    if sheet.chart is not None:
+        series = [i for i in sheet.chart.measures if 0 <= i < len(sheet.measures)] or [0]
+        chart = {"type": sheet.chart.type, "measures": list(dict.fromkeys(series))}
     return {"title": sheet.title, "kind": "aggregate", "group_labels": group_labels,
             "measure_labels": measure_labels, "rows": rows_out, "files": [r.__dict__ for r in reports],
-            "warnings": warnings[:50], "checks": checks, "check_status": summarize(checks)}
+            "warnings": warnings[:50], "checks": checks, "check_status": summarize(checks), "chart": chart}
 
 
 def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str], book: AliasBook) -> dict[str, Any]:
@@ -357,9 +367,10 @@ def run_rows(sheet: OutputSheet, files: list[SourceFile], known: list[str], book
                else short_label(header_table, col(header_table, w))) for w in wanted]
     for f, table, rows in picked:
         cols = [col(table, w) for w in wanted]
+        where = sheet_index(f, sheet.source.sheet, names.sheets())
         for r in rows:
-            out_rows.append({"district": f.district, "file": f.name, "row": r["row"],
-                             "values": [r["values"][c.position] for c in cols]})
+            out_rows.append({"district": f.district, "file": f.name, "file_id": f.id, "sheet_index": where,
+                             "row": r["row"], "values": [r["values"][c.position] for c in cols]})
         checks += check_totals_row(f, table, cols)
         checks += check_error_cells(f, sheet.source.sheet, names.sheets(), table, rows, cols)
 

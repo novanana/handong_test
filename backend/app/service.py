@@ -12,6 +12,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .classify import guess_category, guess_district
+from .engine.history import compact, compare
 from .engine.run import SourceFile, is_number, norm
 from .parser import SUPPORTED_EXTENSIONS, WorkbookResult
 from .parser.excel import analyze_grid, load_grids
@@ -194,3 +195,35 @@ def alias_problem(canonical: str, alias: str) -> str | None:
     if norm(canonical) == norm(alias):
         return "같은 이름끼리는 대응할 필요가 없어요"
     return None
+
+
+# ---------------------------------------------------------------- 실행 이력 (stage 4)
+
+
+def make_run(job_name: str, batch: dict[str, Any], result: dict[str, Any]) -> dict[str, Any]:
+    """One saved run: made when the Excel file is downloaded. Keyed by job name + batch (a re-download replaces it)."""
+    return {"id": new_id(), "job_name": job_name, "batch_id": batch["id"], "batch_created_at": batch["created_at"],
+            "ran_at": now(), "check_status": result.get("check_status"),
+            "sheet_titles": [s["title"] for s in result["sheets"]], "result": compact(result)}
+
+
+def run_meta(run: dict[str, Any]) -> dict[str, Any]:
+    return {k: v for k, v in run.items() if k != "result"}
+
+
+def pick_base(runs: list[dict[str, Any]], job_name: str, batch_id: str,
+              run_id: str | None = None) -> dict[str, Any] | None:
+    """The run to compare with: the one asked for, else the newest run of the same job on another upload."""
+    if run_id:
+        found = next((r for r in runs if r["id"] == run_id), None)
+        if found is None:
+            raise NotFound("비교할 회차를 찾지 못했어요")
+        return found
+    same_job = [r for r in runs if r["job_name"] == job_name and r["batch_id"] != batch_id]
+    return max(same_job, key=lambda r: r["ran_at"], default=None)
+
+
+def comparison(result: dict[str, Any], base: dict[str, Any] | None) -> dict[str, Any]:
+    if base is None:
+        return {"base": None, "sheets": []}
+    return {"base": run_meta(base), "sheets": compare(result, base["result"])}
