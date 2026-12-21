@@ -209,6 +209,23 @@ function SheetEditor({ sheet, schema, onChange, onRemove, onCopy }: {
   );
 }
 
+/** A job JSON written by hand may leave out lists the engine treats as empty: fill them in so the editor can show it. */
+function withDefaults(raw: unknown): Job {
+  const job = raw as Partial<Job> | null;
+  if (!job || !Array.isArray(job.sheets)) throw new Error("sheets가 없어요");
+  return {
+    name: job.name ?? "",
+    sheets: job.sheets.map((s) => ({
+      ...s,
+      source: { ...s.source, table: s.source?.table ?? 0 },
+      filters: (s.filters ?? []).map((f) => ({ ...f, op: f.op ?? "in", values: f.values ?? [] })),
+      group_by: s.group_by ?? [],
+      measures: (s.measures ?? []).map((m) => ({ ...m, agg: m.agg ?? "sum" })),
+      columns: s.columns ?? [],
+    })),
+  };
+}
+
 export default function JobBuilder({ batchId }: { batchId: string }) {
   const [schema, setSchema] = useState<Schema | null>(null);
   const [job, setJob] = useState<Job>({ name: "집계", sheets: [] });
@@ -276,9 +293,8 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
   const importJson = async (file: File | undefined) => {
     if (!file) return;
     try {
-      const parsed = JSON.parse(await file.text()) as Job;
-      if (!Array.isArray(parsed.sheets)) throw new Error("sheets가 없어요");
-      setJob({ name: parsed.name || file.name.replace(/\.json$/i, ""), sheets: parsed.sheets });
+      const parsed = withDefaults(JSON.parse(await file.text()));
+      setJob({ ...parsed, name: parsed.name || file.name.replace(/\.json$/i, "") });
       setResult(null);
       setIssues(null);
     } catch (e) {
@@ -362,7 +378,7 @@ export default function JobBuilder({ batchId }: { batchId: string }) {
             <textarea value={jsonText} onChange={(e) => setJsonText(e.target.value)} spellCheck={false}
               className="h-64 w-full rounded border border-slate-300 p-2 font-mono text-[11px]" />
             <button type="button" className="mt-1 text-sky-700 hover:underline" onClick={() => {
-              try { setJob(JSON.parse(jsonText)); setError(null); } catch (e) { setError(`JSON 오류: ${(e as Error).message}`); }
+              try { setJob(withDefaults(JSON.parse(jsonText))); setError(null); } catch (e) { setError(`JSON 오류: ${(e as Error).message}`); }
             }}>JSON 적용</button>
           </div>
         )}
